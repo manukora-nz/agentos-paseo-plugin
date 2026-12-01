@@ -1227,15 +1227,16 @@ export function claudeCheckPending(state: State) {
 }
 
 // "unavailable": Paseo still has not picked up the sign-in, so a restart is needed. "loading": Paseo 0.17
-// is still checking its providers, so the answer is not known yet. Anything unreadable counts as "ok".
+// is still checking its providers, so the answer is not known yet. Missing or unreadable results leave the check pending.
 export function claudeProviderState(out: string): "ok" | "loading" | "unavailable" {
   try {
     const list = JSON.parse(out.slice(Math.max(0, out.indexOf("[")))) as Array<{ provider?: string; status?: string }>;
     const claude = Array.isArray(list) ? list.find((p) => p?.provider === "claude") : undefined;
-    if (!claude || claude.status === "available") return "ok";
+    if (!claude || !claude.status) return "loading";
+    if (claude.status === "available") return "ok";
     return claude.status === "loading" ? "loading" : "unavailable";
   } catch {
-    return "ok";
+    return "loading";
   }
 }
 
@@ -1766,20 +1767,48 @@ async function disableServers(folder: string, names: string[]) {
 // press could open a second chat or terminal. While a press is still being handled, another press
 // of the same button waits for it instead (2.4.4 review).
 const actionsRunning = new Set<string>();
-export async function runAction(paseo: Paseo, stepId: string, values: Record<string, string>): Promise<ActionResult> {
+const launchSteps = new Set(["agentos-update", "claude-signin", "audit", "onboard", "connectors", "onepassword", "codex", "tune-up", "resume"]);
+const launches = new Map<string, { result: Promise<ActionResult>; expires: number }>();
+
+export function runAction(paseo: Paseo, stepId: string, values: Record<string, string>, operationId?: string): Promise<ActionResult> {
+  if (!operationId || !launchSteps.has(stepId)) return runExclusive(paseo, stepId, values);
+  const now = Date.now();
+  for (const [key, entry] of launches) {
+    if (entry.expires <= now) launches.delete(key);
+  }
+  const key = stepId + ":" + operationId;
+  const existing = launches.get(key);
+  if (existing) return existing.result;
+  let opened: ActionResult | undefined;
+  const result = runExclusive(paseo, stepId, values, (receipt) => { opened = receipt; }).catch((error) => {
+    // Creation succeeded. Return the destination even if recording progress
+    // failed, so a retry cannot launch a second copy of the same operation.
+    if (opened) return opened;
+    throw error;
+  });
+  const entry = { result, expires: Infinity };
+  launches.set(key, entry);
+  void result.then(
+    () => { entry.expires = Date.now() + HANDOFF_FRESH_MS; },
+    () => { launches.delete(key); },
+  );
+  return result;
+}
+
+async function runExclusive(paseo: Paseo, stepId: string, values: Record<string, string>, recordOpened?: (result: ActionResult) => void): Promise<ActionResult> {
   if (actionsRunning.has(stepId)) {
     // An error, not a success, so the page keeps what was typed and does not act on it.
     throw new Error("Still working on your last press of this button. Wait a moment, then press it again if nothing has changed.");
   }
   actionsRunning.add(stepId);
   try {
-    return await runActionNow(paseo, stepId, values);
+    return await runActionNow(paseo, stepId, values, recordOpened);
   } finally {
     actionsRunning.delete(stepId);
   }
 }
 
-async function runActionNow(paseo: Paseo, stepId: string, values: Record<string, string>): Promise<ActionResult> {
+async function runActionNow(paseo: Paseo, stepId: string, values: Record<string, string>, recordOpened?: (result: ActionResult) => void): Promise<ActionResult> {
   invalidateStatus();
   const openWorkspace = async () => {
     const workspace = await paseo.workspaces.open(await currentFolder());
@@ -1807,13 +1836,25 @@ async function runActionNow(paseo: Paseo, stepId: string, values: Record<string,
     });
   const startAgent = async (prompt: string, title: string) => {
     const account = await requireAccount();
-    const now = await loadState();
+    let now = await loadState();
+    // An action can receive a fresh sign-in before the status poll does. Hand it
+    // to the provider check, including when the earlier terminal notice has aged out.
+    if (isManukoraTeam(account) && now.handoffs?.["claude-signin"]) {
+      await updateState((s) => {
+        if (!s.handoffs?.["claude-signin"]) return;
+        if (!claudeCheckPending(s)) s.claudeCheck = { since: Date.now(), daemon: process.ppid };
+        delete s.handoffs["claude-signin"];
+      });
+      invalidateStatus();
+      now = await loadState();
+    }
     if (now.restartDaemon === process.ppid && (now.restartFor ?? []).some((id) => id === "claude-signin" || id === "claude-install")) {
       throw new Error("Restart Paseo first, so it picks up Claude. Fully quit it and open it again; your progress is saved.");
     }
     if (claudeCheckPending(now) || (isManukoraTeam(account) && signInHandedOff(now))) throw new Error(CLAUDE_CHECKING_TEXT);
     const workspace = await openWorkspace();
     const agent = await workspace.agents.create({ config: CLAUDE_AGENT, title, prompt });
+    recordOpened?.({ workspaceId: workspace.id, agentId: agent.id, message: `Opened "${title}". Setup could not save the remaining progress. Check the setup page again.` });
     await handedOff("chat", title);
     return { workspaceId: workspace.id, agentId: agent.id };
   };
@@ -1832,6 +1873,7 @@ async function runActionNow(paseo: Paseo, stepId: string, values: Record<string,
       const target = resolveWindowsCommand(command, searchPath) ?? command;
       const line = `${refresh}; & ${[target, ...args].map(quoteForPowerShell).join(" ")}`;
       await workspace.terminals.create({ name, command: shell, args: ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-NoExit", "-Command", line] });
+      recordOpened?.({ workspaceId: workspace.id, message: `Opened "${name}". Setup could not save the remaining progress. Check the setup page again.` });
       if (track) await handedOff("terminal", name);
       return { message: `Opened ${name}. Look for the new terminal tab at the top of the window; this step updates on its own when you finish there.`, workspaceId: workspace.id };
     }
@@ -1840,6 +1882,7 @@ async function runActionNow(paseo: Paseo, stepId: string, values: Record<string,
     const target = [resolved?.startsWith("/") ? resolved : command, ...args].map(quoteForShell).join(" ");
     // A login shell gives the terminal the same tools the person has in Terminal.
     await workspace.terminals.create({ name, command: shell, args: ["-lc", `exec ${target}`] });
+    recordOpened?.({ workspaceId: workspace.id, message: `Opened "${name}". Setup could not save the remaining progress. Check the setup page again.` });
     if (track) await handedOff("terminal", name);
     return { message: `Opened ${name}. Look for the new terminal tab at the top of the window; this step updates on its own when you finish there.`, workspaceId: workspace.id };
   };

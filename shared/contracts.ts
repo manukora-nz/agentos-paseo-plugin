@@ -47,7 +47,7 @@ export const getStatus = defineRpc({
 
 export const runStep = defineRpc({
   name: "setup.run",
-  input: z.object({ stepId: z.string(), values: z.record(z.string(), z.string()).default({}) }),
+  input: z.object({ stepId: z.string(), operationId: z.string().min(1).max(100).optional(), values: z.record(z.string(), z.string()).default({}) }),
   output: z.object({
     message: z.string(),
     workspaceId: z.string().optional(),

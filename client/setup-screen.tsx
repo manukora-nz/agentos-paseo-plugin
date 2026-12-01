@@ -23,6 +23,10 @@ const marks: Record<Step["status"], string> = {
   waiting: "Waiting",
 };
 
+// Keep the same operation across transport timeouts and screen remounts. A delivered
+// response ends the operation so the next deliberate press can start a new one.
+const pendingLaunches = new Map<string, string>();
+let launchSequence = 0;
 const actionable: Step["status"][] = ["todo", "needs-you", "failed"];
 
 export function SetupScreen({ theme, layout, navigation }: PluginScreenProps) {
@@ -145,7 +149,13 @@ export function SetupScreen({ theme, layout, navigation }: PluginScreenProps) {
     try {
       const entered: Record<string, string> = {};
       for (const input of step.inputs) entered[input.key] = values[step.id]?.[input.key] ?? input.value;
-      const result = await run({ stepId: step.id, values: entered });
+      let operationId = pendingLaunches.get(step.id);
+      if (!operationId) {
+        operationId = Date.now().toString(36) + "-" + (++launchSequence).toString(36) + "-" + Math.random().toString(36).slice(2);
+        pendingLaunches.set(step.id, operationId);
+      }
+      const result = await run({ stepId: step.id, values: entered, operationId });
+      pendingLaunches.delete(step.id);
       setNotice(result.message);
       noticeFrom.current = { step: step.id, ok: true };
       setValues((prev) => ({ ...prev, [step.id]: {} }));

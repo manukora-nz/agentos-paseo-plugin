@@ -29,8 +29,8 @@ export default function contribute(server: PluginServerContext) {
     const view = await restartView();
     return { needed: view.needed, names: view.names, now: view.now };
   });
-  server.handle(runStep, ({ stepId, values }, { paseo }) =>
-    runAction(paseo as unknown as Paseo, stepId, values),
+  server.handle(runStep, ({ stepId, values, operationId }, { paseo }) =>
+    runAction(paseo as unknown as Paseo, stepId, values, operationId),
   );
   server.handle(skipStep, ({ stepId, skipped }) => setSkip(stepId, skipped));
   server.handle(sendReport, ({ text }, { paseo }) => report(paseo as unknown as Paseo, text));
