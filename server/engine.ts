@@ -1,9 +1,11 @@
+import { newFolderInputs } from "../shared/setup-copy";
+import { connectorPlan } from "../shared/connector-plan.cjs";
 import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import type { Step, StatusResult } from "../shared/contracts";
-import { claudePlugins, coreConnectors, paseoPlugins, roleConnectors } from "../shared/recommended";
+import { claudePlugins, paseoPlugins } from "../shared/recommended";
 import {
   defaultFolder,
   defaultFolderIsForced,
@@ -25,7 +27,7 @@ import {
 import { CLAUDE_INSTALL_ARGS, CLAUDE_WINGET_ARGS, ensureClaudeOnUserPath, installWindowsTools, isWindows, quoteForPowerShell, resolveWindowsCommand, windowsPreflight, wingetSucceeded } from "./windows";
 import { bundleFile, bundledRepo, sourceDir, stateDir } from "./util";
 import { identityToken, signIn, signedInEmail } from "./google";
-import { connect, downloadAfterSignIn, fileReport, loadService, refreshSource, teamKeys } from "./source";
+import { connect, downloadAfterSignIn, fileReport, loadService, refreshSource, sourceCacheRecovery, teamKeys } from "./source";
 import { captureSlack, checkIdentity, realCaptureDeps, setPinnedForTests, slackIdentity, SLACK_DOMAIN, type AuthInfo, type CaptureDeps } from "./slack-connect";
 import { deleteSession, markDisconnected, readStoredSession, saveSession, storeName, type SlackSession } from "./slack-store";
 
@@ -47,7 +49,7 @@ interface ActionResult {
 }
 
 const jobs = new Map<string, { running: boolean; error?: string; note?: string }>();
-let connectorCache: { at: number; connected: string[]; missing: string[]; key: string } | null = null;
+let connectorCache: { at: number; connected: string[]; missing: string[]; key: string; login?: string; failed: boolean } | null = null;
 let statusCache: { at: number; value: StatusResult } | null = null;
 let statusInFlight: { generation: number; refresh: boolean; promise: Promise<StatusResult> } | null = null;
 let generation = 0;
@@ -160,10 +162,6 @@ function addOnChosen(intake: string, name: RegExp) {
   return name.test(section);
 }
 
-function rolePicks(intake: string) {
-  return intake.split(/\*\*Role picks:\*\*/i)[1]?.split("\n")[0] ?? "";
-}
-
 function wantsN8n(intake: string) {
   return addOnChosen(intake, /n8n/i);
 }
@@ -184,7 +182,7 @@ export function connectorName(line: string) {
 
 // The same connector: the exact name, or the name with a qualifier in brackets ("Gmail (Manukora)").
 export function connectorNameMatches(actual: string, wanted: string) {
-  const a = actual.toLowerCase();
+  const a = actual.toLowerCase().replace(/^datahub org(?= \(|$)/, "datahub (org)");
   const w = wanted.toLowerCase();
   return a === w || a.startsWith(`${w} (`);
 }
@@ -222,15 +220,9 @@ export function pluginState(inventory: PaseoPluginInventory, id: string): "runni
   return plugin.status === "running" ? "running" : "failed";
 }
 
-async function connectors(folder: string, intake: string, refresh: boolean) {
-  const picks = rolePicks(intake);
-  // Without a Grain seat there is nothing to connect, so Grain is not asked for.
-  const noGrain = /meeting_provider:\s*none/i.test(intake);
-  const wanted = [
-    ...coreConnectors.filter((name) => !(noGrain && name === "Grain")),
-    ...roleConnectors.filter((name) => new RegExp(name, "i").test(picks)),
-  ];
-  const key = wanted.join(",");
+async function connectors(folder: string, intake: string, email: string | undefined, refresh: boolean) {
+  const wanted = connectorPlan(intake).accounts;
+  const key = JSON.stringify([folder, email, wanted]);
   const known = connectorCache && connectorCache.key === key ? connectorCache : null;
   if (known && !refresh && Date.now() - known.at < CONNECTOR_TTL_MS) return { ...known, wanted, checking: false };
   // `claude mcp list` probes every connector on the account; with many organisation connectors it
@@ -238,17 +230,34 @@ async function connectors(folder: string, intake: string, refresh: boolean) {
   // show the last result (or "checking") meanwhile.
   if (!connectorRun) {
     connectorRun = run("claude", ["mcp", "list"], { cwd: folder, timeoutMs: 120000 })
-      .then((result) => {
+      .then(async (result) => {
         const connected: string[] = [];
+        const needsLogin = new Map<string, string>();
         const missing: string[] = [];
         for (const name of wanted) {
           // Exact connector name, so an organisation connector whose name merely contains "Cin7" can no
           // longer stand in for Cin7. Any matching line that is connected counts.
           const lines = result.out.split("\n").filter((l) => connectorNameMatches(connectorName(l), name));
           if (lines.some((l) => connectedInLine(l))) connected.push(name);
-          else missing.push(name);
+          else {
+            missing.push(name);
+            // Never guess between similarly named accounts or send someone to sign in for a network or policy error.
+            if (lines.length === 1 && /needs auth/i.test(lines[0])) {
+              const listed = connectorName(lines[0]);
+              if (listed.toLowerCase() === name.toLowerCase() || (name === "DataHub (org)" && /^DataHub Org$/i.test(listed))) {
+                needsLogin.set(name, listed);
+              }
+            }
+          }
         }
-        connectorCache = { at: Date.now(), connected, missing, key };
+        let login: string | undefined;
+        if (result.code === 0 && email && needsLogin.size) {
+          const help = await run("claude", ["mcp", "login", "--help"], { cwd: folder, timeoutMs: 10000 });
+          if (help.code === 0 && /Usage: claude mcp login\b/.test(help.out) && /claude\.ai connector/i.test(help.out)) {
+            login = needsLogin.get("DataHub (org)") ?? needsLogin.values().next().value;
+          }
+        }
+        connectorCache = { at: Date.now(), connected, missing, key, login, failed: result.code !== 0 };
         // Every connected account connector (names only), for the shared-skill readiness check.
         const all = result.out.split("\n")
           .filter((l) => connectedInLine(l))
@@ -264,7 +273,7 @@ async function connectors(folder: string, intake: string, refresh: boolean) {
   if (testMode) await connectorRun;
   const now = connectorCache && connectorCache.key === key ? connectorCache : null;
   if (now) return { ...now, wanted, checking: Boolean(connectorRun) && !testMode };
-  return { at: 0, connected: [] as string[], missing: [] as string[], key, wanted, checking: true };
+  return { at: 0, connected: [] as string[], missing: [] as string[], key, wanted, checking: true, failed: false, login: undefined };
 }
 let connectorRun: Promise<void> | null = null;
 
@@ -303,6 +312,7 @@ function applyJob(step: Step): Step {
     const hint = isWindows && (step.id === "tools" || step.id === "claude-install" || step.id === "devtools")
       ? " Windows asks for permission for each install: look for a flashing shield icon in the taskbar at the bottom of the screen, click it and choose Yes. Installs can take 5 to 10 minutes."
       : "";
+    if (step.id === "voice") return { ...step, status: "working", detail: "Installing ffmpeg for Loom screenshots. This can take a few minutes." };
     if (step.id === "slack-drafts") {
       return { ...step, status: "working", detail: "Waiting for you to sign in to Manukora's Slack in the Chrome window that opened. This finishes on its own; the window then closes." };
     }
@@ -601,7 +611,7 @@ function googleStep(email: string, required: boolean): Step {
       ? `Signed in as ${email}.`
       : required
         ? "Manukora asks each person to sign in, so access can be managed one person at a time. A Google page opens in your browser."
-        : "Optional. Lets AI & Systems see reports under your name.",
+        : "A Google sign-in page opens in your browser.",
     status: email ? "done" : "todo",
     actionLabel: email ? "Sign in again" : "Sign in",
     skippable: !required,
@@ -613,6 +623,18 @@ function googleStep(email: string, required: boolean): Step {
 async function computeStatus(refresh: boolean): Promise<StatusResult> {
   const state = await loadState();
   const bundled = await bundledRepo();
+  const recovery = bundled ? null : await sourceCacheRecovery();
+  if (recovery) {
+    return {
+      steps: [{
+        id: "source-cache", group: "Manukora", title: "Recover the setup cache", detail: recovery,
+        status: "needs-you", inputs: [], skippable: false, repeatable: false,
+      }],
+      folder: state.folder ?? defaultFolder(),
+      workspaceId: state.workspaceId,
+      restartNeeded: false,
+    };
+  }
   // Refresh first, so a service that just switched sign-in on is seen on this pass.
   if (!bundled) await refreshSource(refresh);
   const service = bundled ? null : await loadService();
@@ -697,17 +719,19 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
   ) => steps.push(applyJob({ skippable: false, inputs: [], repeatable: false, ...step }));
 
   const missingTools = ["git", "node", "powershell", "python"].filter((tool) => !ok(facts[tool]));
+  const existingNodeMismatch = isWindows && facts.node?.startsWith("needs-attention");
   const devTools = ok(facts["developer-tools"]);
   add({
     id: "tools",
     group: `Your ${COMPUTER}`,
     title: "Install the tools AgentOS needs",
-    detail:
-      missingTools.length || !devTools
+    detail: existingNodeMismatch
+      ? `This PC has an unsupported Node version. ${facts.node.replace("needs-attention ", "")}. Ask AI & Systems to help switch versions, then check again.`
+      : missingTools.length || !devTools
         ? `Missing: ${[...(devTools ? [] : ["Apple developer tools"]), ...missingTools].join(", ")}.`
         : "Git, Node, PowerShell and Python are ready.",
     status: missingTools.length || !devTools ? "todo" : "done",
-    actionLabel: "Install them",
+    actionLabel: existingNodeMismatch ? undefined : "Install them",
   });
 
   const claudeInstalled = ok(facts["claude-code"]);
@@ -738,8 +762,7 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
       ? []
       : [
           { key: "folder", label: "Folder", secret: false, value: folder },
-          { key: "name", label: hasFolder ? "Your full name (only for a new folder)" : "Your full name (first and last)", secret: false, value: "" },
-          { key: "email", label: hasFolder ? "Your work email (only for a new folder)" : "Your work email", secret: false, value: "" },
+          ...(hasFolder ? [] : newFolderInputs),
         ],
   });
 
@@ -855,21 +878,30 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
   });
 
   const live = scaffolded && Boolean(state.workspaceId);
-  const conn = live ? await connectors(folder, intake, refresh) : null;
+  const conn = live ? await connectors(folder, intake, account.email, refresh) : null;
   add({
     id: "connectors",
     group: "Full capability",
     title: "Connect your accounts",
     detail: !conn
-      ? "Notion, Slack, Gmail, Calendar, Drive, Grain and the tools for your role."
+      ? "After onboarding, check DataHub (org) and the other accounts selected for your role."
       : conn.checking && !conn.at
-        ? "Checking your connected accounts in the background. With many connectors this takes up to a minute; the screen updates by itself."
+        ? "Checking your connected accounts in the background. The screen updates when the check finishes."
+      : conn.failed
+        ? "Claude could not finish checking your accounts. Press Check again to retry."
       : conn.missing.length
-        ? `Connected: ${conn.connected.length} of ${conn.wanted.length}. Still to do: ${conn.missing.join(", ")}. Turn each on at claude.ai, Settings, Customize, Connectors. Then in the terminal choose Yes if asked, type /mcp, sign in to each and type /exit. Press Check again when you are done. Not using one of these (for example Slack)? Press Skip for now: the rest of setup carries on, and this step turns Done by itself once everything is connected.`
+        ? `Connected: ${conn.connected.length} of ${conn.wanted.length}. Still to do: ${conn.missing.join(", ")}. ` +
+          (conn.login
+            ? `Connect ${conn.login} to open its sign-in. Use your Manukora account, then press Check again for the next connector.`
+            : "Open Claude connector settings and enable the listed accounts. Then open the sign-in terminal, type /mcp and use the arrow keys and Enter. Choose Show unused connectors if needed, select the connector, then Authenticate. Type /exit when done and press Check again.") +
+          (conn.missing.includes("DataHub (org)") ? " Choose DataHub Org for company data. Finance has a separate connector." : "") +
+          " You can Skip for now and return later."
         : "All your accounts are connected.",
-    status: !conn ? "waiting" : conn.checking && !conn.at ? "working" : conn.missing.length ? "needs-you" : "done",
-    actionLabel: "Open sign-in terminal",
-    link: "https://claude.ai/new#customize/connectors",
+    status: !conn ? "waiting" : conn.checking && !conn.at ? "working" : conn.failed ? "failed" : conn.missing.length ? "needs-you" : "done",
+    actionLabel: conn?.missing.length && !conn.failed ? (conn.login ? `Connect ${conn.login}` : "Open Claude sign-in terminal") : undefined,
+    connectorLogin: conn?.login,
+    link: conn?.missing.length && !conn.failed ? "https://claude.ai/customize/connectors" : undefined,
+    linkLabel: "Open Claude connector settings",
     skippable: true,
     repeatable: Boolean(conn),
   });
@@ -952,7 +984,7 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
           : "Turns on once the shared keys are in."
       : ffmpegOk
         ? "Set up. Your first real voice memo or Loom is the test."
-        : "Loom screenshots need ffmpeg. Voice memos do not. Press Install ffmpeg (no Terminal, no Homebrew; a few minutes), or skip it if you do not use Looms.",
+        : "Loom screenshots need ffmpeg. Voice memos do not. Press Install ffmpeg, or skip this step if you do not use Looms.",
     status: keysSkipped && !keysIn ? "skipped" : keysIn ? (ffmpegOk ? "done" : "needs-you") : "waiting",
     actionLabel: keysIn && !ffmpegOk ? "Install ffmpeg" : undefined,
     skippable: keysIn && !ffmpegOk,
@@ -1000,7 +1032,7 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
             : live && slackFolderOk
               ? "needs-you"
               : "waiting",
-    actionLabel: slackRead.state === "error" || (!slackFolderOk && !slackSession) ? undefined : slackSession ? "Reconnect Slack" : "Connect Slack",
+    actionLabel: slackRead.state === "error" || (!slackFolderOk && !slackSession) ? undefined : slackSession ? (slackHealth === "signed-out" ? "Reconnect Slack" : undefined) : "Connect Slack",
     skippable: true,
     repeatable: Boolean((slackSession || slackLegacy) && live),
   });
@@ -1062,14 +1094,27 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
   });
 
   const health = intakePhaseDone(intake, "C");
+  // Old Phase C markers do not record how many examples were used. Read only the
+  // local aggregate, never open a person's messages or drafts for a screen refresh.
+  let writingSamples = 0;
+  if (hasFolder && await exists(path.join(folder, "references", "voice.md"))) {
+    try {
+      const counts = JSON.parse(await readIfThere(path.join(folder, "data", "onboarding", "writing-voice.json")));
+      if ([counts.slack, counts.gmail, counts.slack + counts.gmail].every(n => Number.isSafeInteger(n) && n >= 0)) {
+        writingSamples = counts.slack + counts.gmail;
+      }
+    } catch { /* A missing or unreadable count leaves the step unfinished. */ }
+  }
   add({
     id: "resume",
     group: "Finish",
     title: "Check everything and learn your writing voice",
-    detail: health
-      ? "All checks have run."
-      : "Runs read-only checks, learns how you write, and shows what you can do with it.",
-    status: health ? "done" : live ? "todo" : "waiting",
+    detail: writingSamples
+      ? `Writing voice learned from ${writingSamples} ${writingSamples === 1 ? "message" : "messages"}. ${health ? "All checks have run." : "Run the remaining setup checks."}`
+      : health
+        ? "Your checks ran, but there is no verified message count for your writing voice. Resume onboarding to check your own typed Slack messages and emails."
+        : "Runs read-only checks and learns your writing voice from your own typed Slack messages and emails.",
+    status: health && writingSamples > 0 ? "done" : live ? "todo" : "waiting",
     actionLabel: "Run it",
   });
   const tuneUp = /^Tune-up:\s*(.+?)\s*$/im.exec(await readIfThere(path.join(folder, "context/about-me.md")))?.[1] ?? "";
@@ -1104,13 +1149,15 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
     id: "tune-up",
     group: "Finish",
     title: "Schedule your tune-up",
-    detail: overdue
+    detail: liveSchedule === undefined
+      ? "Paseo could not check your tune-up schedule. Press Check again to retry."
+      : overdue
       ? "Your tune-up has not run for over a week, probably because the computer was asleep. Run it now?"
       : scheduled
         ? `Your tune-up runs ${customCron ? `on your own schedule (${customCron})` : `${tuneUpWhen.day === "Every day" || tuneUpWhen.day === "Weekdays" ? tuneUpWhen.day.toLowerCase() : `every ${tuneUpWhen.day}`} at ${tuneUpWhen.time}`}. Leave your computer on at that time. To change it, edit below and press Change it.`
         : "Keeps AgentOS fast and tidy, and updates it, its connections and Claude Code. Your computer needs to be on at the time you choose.",
-    status: overdue ? "needs-you" : scheduled ? "done" : live ? "todo" : "waiting",
-    actionLabel: overdue ? "Run it now" : scheduled ? "Change it" : "Schedule it",
+    status: liveSchedule === undefined ? "waiting" : overdue ? "needs-you" : scheduled ? "done" : live ? "todo" : "waiting",
+    actionLabel: liveSchedule === undefined ? undefined : overdue ? "Run it now" : scheduled ? "Change it" : "Schedule it",
     skippable: true,
     repeatable: overdue || scheduled,
     inputs: overdue ? [] : whenInputs,
@@ -1123,7 +1170,7 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
     id: "where-to-start",
     group: "Finish",
     title: "Where to start in Paseo",
-    detail: "Optional: a two-minute guide to organising your work, when to start a new workspace, when a tab is enough, and 10 rules of thumb.",
+    detail: "A two-minute guide with 10 rules of thumb.",
     status: "done",
     actionLabel: "Open the guide",
     link: WHERE_TO_START_GUIDE,
@@ -1148,6 +1195,12 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
   const finished = steps
     .filter((step) => handoffs[step.id] && step.status === "done" && !(step.id === "claude-signin" && account.checkFailed))
     .map((step) => step.id);
+  // Each targeted sign-in finishes separately even if other selected accounts are still missing.
+  const connectorHandoff = handoffs.connectors;
+  if (connectorHandoff?.name.startsWith("Connect ") && !finished.includes("connectors") &&
+      conn?.connected.some(name => connectorNameMatches(connectorHandoff.name.slice("Connect ".length), name))) {
+    finished.push("connectors");
+  }
   // Signed in to Claude in a terminal, but Paseo may still show Claude as Unavailable until it
   // re-reads the sign-in. Ask Paseo once; if so, show the restart banner.
   // After a first sign-in, ask Paseo whether it sees Claude. "loading" is not an answer yet: keep a
@@ -1169,7 +1222,9 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
   }
   if (finished.length || restartForClaude || nextCheck !== undefined) {
     await updateState((s) => {
-      for (const id of finished) delete s.handoffs?.[id];
+      for (const id of finished) {
+        if (s.handoffs?.[id]?.at === handoffs[id].at && s.handoffs[id].name === handoffs[id].name) delete s.handoffs[id];
+      }
       if (nextCheck === null) delete s.claudeCheck;
       else if (nextCheck) s.claudeCheck = nextCheck;
       if (restartForClaude) markRestartFor(s, "claude-signin");
@@ -1181,9 +1236,12 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
     const handoff = handoffs[step.id];
     // A sign-in shown as done only from the last answer is still running (it ends on a fresh one).
     const unverified = step.id === "claude-signin" && account.checkFailed === true;
-    if (!handoff || (step.status === "done" && !unverified) || step.status === "working" || Date.now() - handoff.at > HANDOFF_FRESH_MS) return step;
+    if (!handoff || finished.includes(step.id) || (step.status === "done" && !unverified) || step.status === "working" || Date.now() - handoff.at > HANDOFF_FRESH_MS) return step;
     watching = true;
     const where = handoff.kind === "chat" ? `the "${handoff.name}" chat` : `the "${handoff.name}" terminal tab`;
+    if (step.id === "connectors" && handoff.name !== "Connect your accounts") {
+      return { ...step, detail: `Finish the sign-in for ${handoff.name.slice("Connect ".length)} in your browser, then press Check again. ${step.detail}` };
+    }
     if (unverified) {
       return { ...step, detail: `Checking your Claude sign-in from ${where}. If you have finished there, this updates on its own once the check answers. ${step.detail}` };
     }
@@ -1196,10 +1254,9 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
   );
   const restart = await restartView(settled.filter((step) => ["todo", "needs-you", "failed"].includes(step.status)).length);
   return {
-    // Steps stay "done" on the wire so an older setup page still reads this answer; the page shows
-    // the ones listed in restartSteps as "Waiting for restart".
+    // Keep the observed status and the restart requirement independent.
     steps: settled,
-    restartSteps: settled.filter((step) => step.status === "done" && restart.steps.includes(step.id)).map((step) => step.id),
+    restartSteps: settled.filter((step) => step.status !== "skipped" && restart.steps.includes(step.id)).map((step) => step.id),
     folder,
     workspaceId: state.workspaceId,
     restartNeeded: restart.needed,
@@ -1245,21 +1302,7 @@ export function claudeProviderUnavailable(out: string) {
 }
 
 async function roleServerPicks(folder: string, intake: string) {
-  const picks = rolePicks(intake);
-  const names: string[] = [];
-  if (/xero/i.test(picks)) {
-    const nz = /xero-manukora|xero[^,]*\b(nz|manukora)\b/i.test(picks);
-    const us = /xero-ora|xero[^,]*\b(us|ora)\b/i.test(picks);
-    if (nz || !us) names.push("xero-manukora");
-    if (us || !nz) names.push("xero-ora");
-  }
-  if (/datadoe/i.test(picks)) names.push("datadoe");
-  // datahub-postgres is retired (DataHub goes through the DataHub (org) connector, AIS-278), so an
-  // old pick never turns it back on.
-  if (/higgsfield/i.test(picks)) names.push("higgsfield");
-  if (/better-notion/i.test(picks)) names.push("better-notion-mcp");
-  if (wantsN8n(intake)) names.push("n8n-mcp");
-  if (addOnChosen(intake, /github/i)) names.push("github");
+  const names = connectorPlan(intake).servers;
   const raw = (await readIfThere(path.join(folder, ".claude/settings.json"))) || "{}";
   const enabled = (JSON.parse(raw) as { enabledMcpjsonServers?: string[] }).enabledMcpjsonServers ?? [];
   return names.map((name) => ({ name, enabled: enabled.includes(name) }));
@@ -1419,7 +1462,7 @@ async function fillSharedKeys(folder: string) {
   });
 }
 
-async function currentFolder() {
+export async function currentFolder() {
   const state = await loadState();
   if (!state.folder) throw new Error("Create your AgentOS folder first.");
   return state.folder;
@@ -1899,6 +1942,7 @@ async function runActionNow(paseo: Paseo, stepId: string, values: Record<string,
     case "tools": {
       const facts = await preflight((await loadState()).folder ?? defaultFolder());
       if (isWindows) {
+        if (facts.node?.startsWith("needs-attention")) throw new Error("Ask AI & Systems to help switch this PC to Node 24 LTS before continuing.");
         const missing = ["git", "node", "powershell", "python"].filter((tool) => !ok(facts[tool]));
         startJob("tools", async () => {
           await installWindowsTools(run, missing);
@@ -1968,7 +2012,7 @@ async function runActionNow(paseo: Paseo, stepId: string, values: Record<string,
       if (!(await exists(script))) return { message: "Updating your AgentOS.", ...(await startAgent("/update", "Update AgentOS")) };
       // Name Manukora's release explicitly: a folder whose remote is GitHub would otherwise update to
       // GitHub main, which can be behind the release, and this step would never clear.
-      const releaseSource = (await exists(bundleFile())) ? ` -Source ${JSON.stringify(bundleFile())}` : "";
+      const releaseSource = !(await bundledRepo()) && (await exists(bundleFile())) ? ` -Source ${JSON.stringify(bundleFile())}` : "";
       const prompt =
         "Update this AgentOS folder to the latest Manukora release. Run exactly this command from the folder root " +
         `and follow what it prints:\n\npwsh -NoProfile -File ${JSON.stringify(script)} -NodePath .${releaseSource}\n\n` +
@@ -2029,9 +2073,23 @@ async function runActionNow(paseo: Paseo, stepId: string, values: Record<string,
       });
       return { message: "Onboarding started.", ...launched };
     }
-    case "connectors":
+    case "connectors": {
+      const target = values.connectorLogin;
+      if (!target) {
+        connectorCache = null;
+        return openTerminal("Connect your accounts", "claude");
+      }
+      const account = await requireAccount();
+      const folder = await currentFolder();
+      const intake = await readIfThere(path.join(folder, "aios-intake.md"));
+      const key = JSON.stringify([folder, account.email, connectorPlan(intake).accounts]);
+      if (!connectorCache || connectorCache.key !== key || connectorCache.login !== target || Date.now() - connectorCache.at > CONNECTOR_TTL_MS) {
+        throw new Error("Your connector list has changed. Press Check again and choose the connector shown.");
+      }
       connectorCache = null;
-      return openTerminal("Connect your accounts", "claude");
+      const opened = await openTerminal(`Connect ${target}`, "claude", ["mcp", "login", `claude.ai ${target}`]);
+      return { ...opened, message: `Finish the sign-in for ${target} in your browser, then return to AgentOS setup and press Check again.` };
+    }
     case "onepassword": {
       const facts = await preflight(await currentFolder());
       if (!ok(facts["1password-cli"])) return { message: "Install the 1Password CLI from the page that just opened, then come back." };

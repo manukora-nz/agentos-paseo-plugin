@@ -1,6 +1,8 @@
 // Where AgentOS comes from when the plugin is installed on its own (staff): the company service.
 // The plugin holds no company content; it downloads the AgentOS release as a Git bundle.
-import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { chmod, lstat, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { identityToken, signedInEmail, signOut, type IdentityConfig } from "./google";
 import { bundleFile, exists, lastLines, run, serviceFile, sourceDir, stateDir } from "./util";
@@ -79,36 +81,108 @@ async function sourceHead() {
   return (await run("git", ["-C", sourceDir(), "rev-parse", "HEAD"])).out.split("\n")[0]?.trim() ?? "";
 }
 
-// One download at a time: a double click or a status refresh must not share the temp file or
-// run two Git operations in the same folder.
-let downloading: Promise<void> = Promise.resolve();
-function download(service: Service) {
-  const next = downloading.then(() => downloadNow(service));
-  downloading = next.catch(() => undefined);
-  return next;
+// An interrupted install can leave a populated folder that Git cannot clone into.
+export async function sourceCacheRecovery(): Promise<string | null> {
+  const dir = sourceDir();
+  try {
+    if (!(await lstat(dir)).isDirectory() || await exists(path.join(dir, ".git"))) return null;
+    if ((await readdir(dir)).length === 0) return null;
+    return `Move the setup cache folder "${dir}" to a backup location, then press Check again. Setup will download a fresh copy.`;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
 }
 
-async function downloadNow(service: Service) {
+// Only a standalone setup's private source clone is repairable. Never follow an
+// aliased worktree or gitdir into another checkout.
+async function checkSourceLocation() {
+  for (const dir of [sourceDir(), path.join(sourceDir(), ".git")]) {
+    try {
+      if (!(await lstat(dir)).isDirectory()) throw new Error("The setup source is not a private cache directory. Check its location before repairing it.");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  const recovery = await sourceCacheRecovery();
+  if (recovery) throw new Error(recovery);
+  if (await exists(path.join(sourceDir(), ".git"))) {
+    const top = await run("git", ["-C", sourceDir(), "rev-parse", "--show-toplevel"]);
+    if (top.code !== 0 || path.relative(await realpath(sourceDir()), await realpath(top.out)) !== "") {
+      throw new Error("The setup cache points to another working directory. Check its location before repairing it.");
+    }
+  }
+}
+
+async function repairTrackedSource() {
+  const git = (args: string[]) => run("git", ["-C", sourceDir(), ...args], { timeoutMs: 300000 });
+  const difference = await git(["diff", "--no-ext-diff", "--quiet", "HEAD", "--", "."]);
+  if (difference.code === 0) return;
+  if (difference.code !== 1) throw new Error("Could not verify the cached AgentOS files. Check again.");
+
+  // Rebuild the index from HEAD so only release-owned paths are restored. Something
+  // staged locally as an addition remains on disk as an untracked file.
+  const reset = await git(["reset", "-q", "--mixed", "HEAD"]);
+  if (reset.code !== 0) throw new Error("Could not repair the cached AgentOS index.");
+  const obstructions = await git(["ls-files", "--killed"]);
+  if (obstructions.code !== 0 || obstructions.out) {
+    throw new Error("Untracked files may block repair of the setup cache. Move them aside before checking again.");
+  }
+  const restore = await git(["restore", "--worktree", "--", "."]);
+  if (restore.code !== 0 || (await git(["diff", "--no-ext-diff", "--quiet", "HEAD", "--", "."])).code !== 0) {
+    throw new Error("Could not restore the tracked AgentOS setup files. Check again.");
+  }
+}
+
+async function bundleDigest(file: string) {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(file)) hash.update(chunk);
+  return hash.digest("hex");
+}
+
+// Fetch into an empty object database. Fetching into the existing source could skip the
+// pack entirely when it already contains the advertised commit, hiding a truncated pack.
+async function validateBundle(file: string, sha: string) {
+  const probe = path.join(stateDir(), `verify-${randomUUID()}.git`);
+  try {
+    const clone = await run("git", ["-c", "fetch.fsckObjects=true", "clone", "--bare", "-q", "--single-branch", "--branch", "main", file, probe], { timeoutMs: 300000 });
+    if (clone.code === 0) {
+      const head = await run("git", ["-C", probe, "rev-parse", "--verify", "refs/heads/main^{commit}"]);
+      if (head.code === 0 && head.out.trim() === sha) return;
+    }
+    throw new Error("The AgentOS download was incomplete or did not match the assigned release. Check again.");
+  } finally {
+    await rm(probe, { recursive: true, force: true });
+  }
+}
+
+async function download(service: Service, sha: string) {
   const res = await call(service, "/v1/bundle");
   await mkdir(stateDir(), { recursive: true });
-  const tmp = `${bundleFile()}.${process.pid}.tmp`;
-  await writeFile(tmp, Buffer.from(await res.arrayBuffer()));
-  const verify = await run("git", ["bundle", "list-heads", tmp]);
-  if (verify.code !== 0 || !/refs\/heads\/main/.test(verify.out)) {
+  const tmp = `${bundleFile()}.${randomUUID()}.tmp`;
+  try {
+    const data = Buffer.from(await res.arrayBuffer());
+    await writeFile(tmp, data, { mode: 0o600 });
+    await validateBundle(tmp, sha);
+    const dir = sourceDir();
+    if (!(await exists(path.join(dir, ".git")))) {
+      // Git refuses a nonempty destination, preserving any files outside a checkout.
+      const clone = await run("git", ["clone", "-q", "--branch", "main", tmp, dir], { timeoutMs: 300000 });
+      if (clone.code !== 0) throw new Error(`Copying AgentOS did not finish: ${lastLines(clone.out)}`);
+    } else if (await sourceHead() !== sha) {
+      const fetched = await run("git", ["-C", dir, "fetch", "-q", tmp, "refs/heads/main"], { timeoutMs: 300000 });
+      if (fetched.code !== 0) throw new Error(`Updating AgentOS did not finish: ${lastLines(fetched.out)}`);
+      await repairTrackedSource();
+      // Refuse the new release if checking it out would overwrite a local scratch file.
+      const reset = await run("git", ["-C", dir, "checkout", "-q", "--no-overwrite-ignore", "-B", "main", sha]);
+      if (reset.code !== 0) throw new Error(`Updating AgentOS did not finish: ${lastLines(reset.out)}`);
+    }
+    if (await sourceHead() !== sha) throw new Error("The cached AgentOS release differs from the service. Check again.");
+    await rename(tmp, bundleFile());
+    return createHash("sha256").update(data).digest("hex");
+  } finally {
     await rm(tmp, { force: true });
-    throw new Error("The AgentOS download was incomplete. Try again.");
   }
-  const dir = sourceDir();
-  if (!(await exists(path.join(dir, ".git")))) {
-    await rm(dir, { recursive: true, force: true });
-    const clone = await run("git", ["clone", "-q", "--branch", "main", tmp, dir], { timeoutMs: 300000 });
-    if (clone.code !== 0) throw new Error(`Copying AgentOS did not finish: ${lastLines(clone.out)}`);
-  } else {
-    const fetched = await run("git", ["-C", dir, "fetch", "-q", tmp, "main"], { timeoutMs: 300000 });
-    if (fetched.code !== 0) throw new Error(`Updating AgentOS did not finish: ${lastLines(fetched.out)}`);
-    await run("git", ["-C", dir, "reset", "-q", "--hard", "FETCH_HEAD"]);
-  }
-  await rename(tmp, bundleFile());
 }
 
 // Check the key and connect for the first time. Nothing is saved unless the key works. When the
@@ -123,7 +197,7 @@ export async function connect(url: string, key: string): Promise<"downloaded" | 
     return "needs-sign-in";
   }
   try {
-    await fetchRelease(service);
+    await checkRelease(service, true);
   } catch (error) {
     // A leftover or revoked sign-in: keep the accepted key and ask for a fresh sign-in.
     if (error instanceof IdentityRequired) {
@@ -136,10 +210,43 @@ export async function connect(url: string, key: string): Promise<"downloaded" | 
   return "downloaded";
 }
 
-async function fetchRelease(service: Service) {
-  const release = (await (await call(service, "/v1/release")).json()) as { sha?: string };
-  if (!release.sha) throw new Error("The Manukora service did not say which release to use.");
-  await download(service);
+// Serialize the cache and its verification receipt across sign-in and background refreshes.
+let releaseChecks: Promise<void> = Promise.resolve();
+function checkRelease(service: Service, initial: boolean) {
+  const next = releaseChecks.then(() => checkReleaseNow(service, initial));
+  releaseChecks = next.catch(() => undefined);
+  return next;
+}
+
+async function checkReleaseNow(service: Service, initial: boolean) {
+  const release = (await (await call(service, "/v1/release", initial ? 120000 : 10000)).json()) as { sha?: string };
+  if (!release.sha || !/^[a-f0-9]{40}$/.test(release.sha)) throw new Error("The Manukora service did not say which release to use.");
+  await checkSourceLocation();
+  const file = path.join(stateDir(), "release-check.json");
+  let digest: string | undefined;
+  if (!initial && release.sha === await sourceHead()) {
+    try {
+      const receipt = JSON.parse(await readFile(file, "utf8").catch(() => "{}"));
+      const hash = await bundleDigest(bundleFile());
+      // Older plugins recorded only the release SHA and check time. Verify that bundle
+      // locally once before upgrading the receipt, including when there is no receipt yet.
+      if (receipt.sha !== release.sha || !receipt.bundleSha256) await validateBundle(bundleFile(), release.sha);
+      else if (receipt.bundleSha256 !== hash) throw new Error("Cached bundle changed.");
+      digest = hash;
+    } catch { /* Missing or damaged local copy. Re-download the assigned release below. */ }
+  }
+  if (!digest) digest = await download(service, release.sha);
+  await repairTrackedSource();
+  const tmp = file + "." + randomUUID() + ".tmp";
+  try {
+    await writeFile(tmp, JSON.stringify({ sha: release.sha, bundleSha256: digest, checkedAt: new Date().toISOString() }), { mode: 0o600 });
+    await rename(tmp, file);
+  } catch {
+    // An optional audit receipt must not turn a verified download into a failed sign-in.
+    console.error("Could not save the AgentOS release check for audit.");
+  } finally {
+    await rm(tmp, { force: true }).catch(() => undefined);
+  }
   lastCheck = Date.now();
 }
 
@@ -158,7 +265,7 @@ async function refreshConfig(service: Service) {
 export async function downloadAfterSignIn() {
   const service = await loadService();
   if (!service) throw new Error("Connect to Manukora first.");
-  await fetchRelease(service);
+  await checkRelease(service, true);
 }
 
 // At most hourly, fetch a newer release if the service has one. Failures never block the screen.
@@ -180,9 +287,7 @@ export function refreshSource(force = false): Promise<void> {
       // skip the check until the next hour instead of each waiting on it.
       // Shares the short timeout: if the service is unreachable this fails fast and is recorded.
       await refreshConfig(service);
-      const release = (await (await call(service, "/v1/release", 10000)).json()) as { sha?: string };
-      if (release.sha && release.sha !== (await sourceHead())) await download(service);
-      lastCheck = Date.now();
+      await checkRelease(service, false);
     } catch (error) {
       lastCheck = Date.now();
       console.error(`AgentOS release check failed: ${error instanceof Error ? error.message : error}`);

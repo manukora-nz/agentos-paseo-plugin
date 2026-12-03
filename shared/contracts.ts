@@ -16,6 +16,8 @@ export const Step = z.object({
   status: z.enum(["done", "todo", "needs-you", "working", "skipped", "failed", "waiting"]),
   actionLabel: z.string().optional(),
   link: z.string().optional(),
+  linkLabel: z.string().optional(),
+  connectorLogin: z.string().optional(),
   skippable: z.boolean().default(false),
   repeatable: z.boolean().default(false),
   inputs: z.array(StepInput).default([]),
@@ -32,7 +34,7 @@ export const StatusResult = z.object({
   restartFor: z.array(z.string()).optional(),
   restartNow: z.boolean().optional(),
   restartPickedUp: z.array(z.string()).optional(),
-  // Finished steps whose change takes effect only after the restart (shown as "Waiting for restart").
+  // Steps with a recorded restart requirement, including steps still in progress.
   restartSteps: z.array(z.string()).optional(),
   // True while a step is running in a chat or terminal, so the page checks more often.
   watching: z.boolean().optional(),
@@ -69,6 +71,12 @@ export const sendReport = defineRpc({
     agentId: z.string().optional(),
     workspaceId: z.string().optional(),
   }),
+});
+
+export const checkStorage = defineRpc({
+  name: "setup.storage",
+  input: z.object({}),
+  output: z.object({ text: z.string() }),
 });
 
 export const checkUpdates = defineRpc({

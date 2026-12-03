@@ -4,6 +4,7 @@ import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import {
   applyUpdates,
   checkUpdates,
+  checkStorage,
   getStatus,
   runStep,
   sendReport,
@@ -11,6 +12,7 @@ import {
   type StatusResult,
   type Step,
 } from "../shared/contracts";
+import { optionalReason, setupInputs, setupSummary } from "../shared/setup-copy";
 import { pickedUpNotice, restartBanner } from "./restart-copy";
 
 const marks: Record<Step["status"], string> = {
@@ -34,6 +36,9 @@ export function SetupScreen({ theme, layout, navigation }: PluginScreenProps) {
   const run = useRpc(runStep);
   const skip = useRpc(skipStep);
   const report = useRpc(sendReport);
+  const storage = useRpc(checkStorage);
+  const [storageText, setStorageText] = useState("");
+  const [checkingStorage, setCheckingStorage] = useState(false);
   const check = useRpc(checkUpdates);
   const apply = useRpc(applyUpdates);
   const [data, setData] = useState<StatusResult | null>(null);
@@ -148,20 +153,22 @@ export function SetupScreen({ theme, layout, navigation }: PluginScreenProps) {
     noticeFrom.current = null;
     try {
       const entered: Record<string, string> = {};
-      for (const input of step.inputs) entered[input.key] = values[step.id]?.[input.key] ?? input.value;
-      let operationId = pendingLaunches.get(step.id);
+      for (const input of setupInputs(step, values[step.id]?.folder)) entered[input.key] = values[step.id]?.[input.key] ?? input.value;
+      if (step.connectorLogin) entered.connectorLogin = step.connectorLogin;
+      const launchKey = step.connectorLogin ? `${step.id}:${step.connectorLogin}` : step.id;
+      let operationId = pendingLaunches.get(launchKey);
       if (!operationId) {
         operationId = Date.now().toString(36) + "-" + (++launchSequence).toString(36) + "-" + Math.random().toString(36).slice(2);
-        pendingLaunches.set(step.id, operationId);
+        pendingLaunches.set(launchKey, operationId);
       }
       const result = await run({ stepId: step.id, values: entered, operationId });
-      pendingLaunches.delete(step.id);
+      pendingLaunches.delete(launchKey);
       setNotice(result.message);
       noticeFrom.current = { step: step.id, ok: true };
       setValues((prev) => ({ ...prev, [step.id]: {} }));
       if (result.agentId) navigation?.openAgent?.({ agentId: result.agentId });
       else if (result.workspaceId) navigation?.openWorkspace?.({ workspaceId: result.workspaceId });
-      if (step.link) void openExternalUrl(step.link);
+      if (step.link && !step.linkLabel) void openExternalUrl(step.link);
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err));
       noticeFrom.current = { step: step.id, ok: false };
@@ -189,21 +196,13 @@ export function SetupScreen({ theme, layout, navigation }: PluginScreenProps) {
     for (const step of data?.steps ?? []) map.set(step.group, [...(map.get(step.group) ?? []), step]);
     return [...map.entries()];
   }, [data]);
-  const remaining = data?.steps.filter((s) => s.status !== "done" && s.status !== "skipped").length ?? 0;
-  const waitsForRestart = (step: Step) => step.status === "done" && !!data?.restartSteps?.includes(step.id);
-  const restartOnly = !!data && !remaining && data.restartNeeded;
+  const restartPending = (step: Step) => !!data?.restartSteps?.includes(step.id);
 
   return (
     <ScrollView style={styles.root} contentContainerStyle={styles.body}>
       <Text style={styles.h1}>Set up AgentOS</Text>
       <Text style={styles.muted}>
-        {!data
-          ? "Checking your computer..."
-          : remaining
-            ? `${remaining} ${remaining === 1 ? "step" : "steps"} left. Work down the list. You can come back any time.`
-            : restartOnly
-              ? "Almost done: restart Paseo once to finish."
-              : "All done. AgentOS is ready."}
+        {data ? setupSummary(data.steps, data.restartNeeded) : "Checking your computer..."}
       </Text>
       <View style={styles.actions}>
         <Pressable accessibilityRole="button" style={styles.quiet} onPress={() => void refresh(true)}>
@@ -228,13 +227,16 @@ export function SetupScreen({ theme, layout, navigation }: PluginScreenProps) {
             <View key={step.id} style={styles.card}>
               <View style={styles.row}>
                 <Text style={styles.text}>{step.title}</Text>
-                <Text style={styles.muted}>{waitsForRestart(step) ? "Waiting for restart" : marks[step.status]}</Text>
+                <Text style={styles.muted}>{restartPending(step) && step.status === "done" ? "Waiting for restart" : marks[step.status]}</Text>
               </View>
               <Text selectable style={styles.muted}>
-                {waitsForRestart(step) ? `Takes effect after you restart Paseo. ${step.detail}` : step.detail}
+                {step.detail}{restartPending(step) ? " This step needs a Paseo restart." : ""}
               </Text>
+              {optionalReason(step) ? (
+                <Text style={styles.muted}>Optional. {optionalReason(step)}</Text>
+              ) : null}
               {actionable.includes(step.status) || step.repeatable
-                ? step.inputs.map((input) => (
+                ? setupInputs(step, values[step.id]?.folder).map((input) => (
                     <TextInput
                       key={input.key}
                       accessibilityLabel={input.label}
@@ -257,10 +259,15 @@ export function SetupScreen({ theme, layout, navigation }: PluginScreenProps) {
                     accessibilityRole="button"
                     accessibilityLabel={step.actionLabel}
                     disabled={busy === step.id}
-                    style={styles.primary}
+                    style={step.status === "done" ? styles.quiet : styles.primary}
                     onPress={() => void act(step)}
                   >
-                    <Text style={styles.primaryText}>{busy === step.id ? "One moment..." : step.actionLabel}</Text>
+                    <Text style={step.status === "done" ? styles.quietText : styles.primaryText}>{busy === step.id ? "One moment..." : step.actionLabel}</Text>
+                  </Pressable>
+                ) : null}
+                {step.link && step.linkLabel && actionable.includes(step.status) ? (
+                  <Pressable accessibilityRole="link" style={styles.quiet} onPress={() => void openExternalUrl(step.link!)}>
+                    <Text style={styles.quietText}>{step.linkLabel}</Text>
                   </Pressable>
                 ) : null}
                 {(step.skippable && step.status !== "done") || (step.status === "skipped" && step.id !== "voice") ? (
@@ -296,6 +303,23 @@ export function SetupScreen({ theme, layout, navigation }: PluginScreenProps) {
           </Pressable>
         </View>
         {reportNotice ? <Text selectable style={styles.muted}>{reportNotice}</Text> : null}
+      </View>
+      <Text style={styles.h2}>Storage</Text>
+      <View style={styles.card}>
+        {storageText ? <Text selectable style={styles.text}>{storageText}</Text> : null}
+        <Pressable accessibilityRole="button" disabled={checkingStorage} style={styles.quiet}
+          onPress={async () => {
+            setCheckingStorage(true);
+            try {
+              setStorageText((await storage({})).text);
+            } catch {
+              setStorageText("Couldn’t read storage. Check that your AgentOS folder is set up.");
+            } finally {
+              setCheckingStorage(false);
+            }
+          }}>
+          <Text style={styles.quietText}>{checkingStorage ? "Checking storage..." : "Check folder size and free disk space"}</Text>
+        </Pressable>
       </View>
       <Text style={styles.h2}>Updates</Text>
       <View style={styles.card}>

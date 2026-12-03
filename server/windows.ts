@@ -33,6 +33,7 @@ export function windowsToolDirs(): string[] {
   return [
     path.join(home, ".local", "bin"),
     path.join(local, "Microsoft", "WinGet", "Links"),
+    path.join(programs, "WinGet", "Links"),
     path.join(local, "Microsoft", "WindowsApps"),
     path.join(programs, "Git", "cmd"),
     path.join(programs, "nodejs"),
@@ -102,7 +103,7 @@ export async function windowsPreflight(run: Runner, folders: string[]): Promise<
   facts.git = git ? `ok ${git.replace(/^git version\s*/, "")}` : "missing";
 
   if (!node) facts.node = "missing";
-  else facts.node = versionParts(node)[0] >= 22 ? `ok ${node}` : `needs-attention ${node} (Node 22 or later is required)`;
+  else facts.node = [22, 24].includes(versionParts(node)[0]) ? `ok ${node}` : `needs-attention ${node} (use Node 24 LTS, or 22 LTS)`;
 
   if (!pwsh) facts.powershell = "missing";
   else facts.powershell = versionParts(pwsh)[0] >= 7 ? `ok ${pwsh}` : `needs-attention ${pwsh}`;
@@ -148,7 +149,7 @@ export async function windowsPreflight(run: Runner, folders: string[]): Promise<
 // What winget calls each tool. Pinned to the major versions AgentOS supports.
 export const WINGET_IDS: Record<string, string> = {
   git: "Git.Git",
-  node: "OpenJS.NodeJS.LTS",
+  node: "OpenJS.NodeJS.24",
   powershell: "Microsoft.PowerShell",
   python: "Python.Python.3.12",
   ffmpeg: "Gyan.FFmpeg",

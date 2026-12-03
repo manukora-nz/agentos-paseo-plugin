@@ -1,11 +1,15 @@
+import { realpath } from "node:fs/promises";
+import path from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { identityToken } from "./server/google";
+import { measureStorage } from "./server/storage";
 import { keepInboxFresh } from "./server/inbox";
 import { loadService, refreshSource, teamKeys } from "./server/source";
-import { bundleFile, exists, serviceFile } from "./server/util";
+import { bundledRepo, bundleFile, exists, loadState, serviceFile } from "./server/util";
 import {
   applyUpdates,
   checkUpdates,
+  checkStorage,
   getRestart,
   getStatus,
   runStep,
@@ -13,6 +17,7 @@ import {
   skipStep,
 } from "./shared/contracts";
 import {
+  currentFolder,
   report,
   restartView,
   runAction,
@@ -24,6 +29,13 @@ import {
 } from "./server/engine";
 
 export default function contribute(server: PluginServerContext) {
+  server.handle(checkStorage, async () => {
+    try {
+      return { text: await measureStorage(await currentFolder()) };
+    } catch {
+      throw new Error("Could not read AgentOS storage.");
+    }
+  });
   server.handle(getStatus, ({ refresh }) => status(refresh));
   server.handle(getRestart, async () => {
     const view = await restartView();
@@ -36,15 +48,20 @@ export default function contribute(server: PluginServerContext) {
   server.handle(sendReport, ({ text }, { paseo }) => report(paseo as unknown as Paseo, text));
   server.handle(checkUpdates, () => updatesCheck());
   server.handle(applyUpdates, () => updatesApply());
-  // Every agent finds the latest downloaded AgentOS release here, so updates and the scheduled
-  // tune-up need no GitHub access.
   server.before("agent.session_open", async ({ request }) => {
-    // Check the service first (at most hourly, never throws), so a scheduled tune-up gets the
-    // latest release even if nobody has opened the setup screen. Wait at most 20 seconds: a slow
-    // service must not hold up ordinary agents, which then use the release already downloaded.
-    await Promise.race([refreshSource(), new Promise((resolve) => setTimeout(resolve, 20000).unref?.())]);
     const env: Record<string, string> = { ...request.env };
-    if (await exists(bundleFile())) env.AGENTOS_UPDATE_SOURCE = bundleFile();
+    // The service release belongs to the standalone installation's selected folder.
+    // A second checkout, or the developer plugin, must keep its own update route.
+    const selected = (await loadState()).folder;
+    const selectedPath = selected ? await realpath(selected).catch(() => undefined) : undefined;
+    const cwd = selectedPath ? await realpath(request.cwd).catch(() => undefined) : undefined;
+    const managed = cwd && selectedPath && path.relative(selectedPath, cwd) === "" && await bundledRepo().catch(() => undefined) === null;
+    if (managed) {
+      await Promise.race([refreshSource(), new Promise((resolve) => setTimeout(resolve, 20000).unref?.())]);
+      if (await exists(bundleFile())) env.AGENTOS_UPDATE_SOURCE = bundleFile();
+    } else if (env.AGENTOS_UPDATE_SOURCE === bundleFile()) {
+      delete env.AGENTOS_UPDATE_SOURCE;
+    }
     if (await exists(serviceFile())) {
       env.AGENTOS_SERVICE_FILE = serviceFile();
       // A signed-in person's ID token (at least 10 minutes left), so /report in chat files under them.
