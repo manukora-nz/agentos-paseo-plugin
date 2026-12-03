@@ -49,7 +49,7 @@ interface ActionResult {
 }
 
 const jobs = new Map<string, { running: boolean; error?: string; note?: string }>();
-let connectorCache: { at: number; connected: string[]; missing: string[]; key: string; login?: string; failed: boolean } | null = null;
+let connectorCache: { at: number; connected: string[]; missing: string[]; needsAuth: string[]; unavailable: string[]; key: string; login?: string; failed: boolean; problem?: string } | null = null;
 let statusCache: { at: number; value: StatusResult } | null = null;
 let statusInFlight: { generation: number; refresh: boolean; promise: Promise<StatusResult> } | null = null;
 let generation = 0;
@@ -108,7 +108,7 @@ async function readClaudeAccount(timeoutMs: number): Promise<ClaudeAccount | nul
   const result = await run("claude", ["auth", "status"], { timeoutMs });
   try {
     const parsed = JSON.parse(result.out) as ClaudeAccount;
-    return parsed && typeof parsed === "object" && typeof parsed.loggedIn === "boolean" ? parsed : null;
+    return parsed && typeof parsed === "object" && typeof parsed.loggedIn === "boolean" && (!parsed.loggedIn || result.code === 0) ? parsed : null;
   } catch {
     return null;
   }
@@ -171,8 +171,11 @@ function codexLoggedIn(result: { code: number; out: string }) {
 }
 
 export function connectedInLine(line: string) {
-  if (/needs auth|failed|not connected|disconnected/i.test(line)) return false;
-  return /\bconnected\b/i.test(line);
+  return /(?:^|\s-\s)(?:[✓✔√]\uFE0F?\s*)?connected\s*$/i.test(line.trim());
+}
+
+function authRequiredInLine(line: string) {
+  return /\s-\s(?:[!⚠‼]\uFE0F?\s*)?needs auth(?:entication)?\s*$/i.test(line);
 }
 
 // "claude.ai Cin7: https://... - ✔ Connected" -> "Cin7". Empty for anything that is not an account connector.
@@ -233,16 +236,22 @@ async function connectors(folder: string, intake: string, email: string | undefi
       .then(async (result) => {
         const connected: string[] = [];
         const needsLogin = new Map<string, string>();
+        const inventory = result.out.split("\n").filter(line => connectorName(line));
         const missing: string[] = [];
+        const unavailable: string[] = [];
+        const needsAuth: string[] = [];
         for (const name of wanted) {
           // Exact connector name, so an organisation connector whose name merely contains "Cin7" can no
           // longer stand in for Cin7. Any matching line that is connected counts.
-          const lines = result.out.split("\n").filter((l) => connectorNameMatches(connectorName(l), name));
+          const lines = inventory.filter((l) => connectorNameMatches(connectorName(l), name));
           if (lines.some((l) => connectedInLine(l))) connected.push(name);
-          else {
+          else if (lines.length && !lines.some(line => authRequiredInLine(line))) {
+            unavailable.push(name);
+          } else {
             missing.push(name);
+            if (lines.some(line => authRequiredInLine(line))) needsAuth.push(name);
             // Never guess between similarly named accounts or send someone to sign in for a network or policy error.
-            if (lines.length === 1 && /needs auth/i.test(lines[0])) {
+            if (lines.length === 1 && authRequiredInLine(lines[0])) {
               const listed = connectorName(lines[0]);
               if (listed.toLowerCase() === name.toLowerCase() || (name === "DataHub (org)" && /^DataHub Org$/i.test(listed))) {
                 needsLogin.set(name, listed);
@@ -257,13 +266,21 @@ async function connectors(folder: string, intake: string, email: string | undefi
             login = needsLogin.get("DataHub (org)") ?? needsLogin.values().next().value;
           }
         }
-        connectorCache = { at: Date.now(), connected, missing, key, login, failed: result.code !== 0 };
+        const finalAccount = result.code === 0 && email ? await readClaudeAccount(10000) : null;
+        const sameAccount = Boolean(email && finalAccount?.loggedIn && finalAccount.email?.toLowerCase() === email.toLowerCase());
+        const problem = result.code !== 0 ? "Claude could not finish the connector check. Press Check again to retry."
+          : !sameAccount ? "The work account could not be confirmed throughout the check. Check the account in Claude, then press Check again."
+          : undefined;
+        connectorCache = { at: Date.now(), connected, missing, needsAuth, unavailable, key, login: problem ? undefined : login, failed: Boolean(problem), problem };
         // Every connected account connector (names only), for the shared-skill readiness check.
         const all = result.out.split("\n")
           .filter((l) => connectedInLine(l))
           .map(connectorName)
           .filter(Boolean);
-        if (result.code === 0) void writeConnectorStatus(all);
+        // Unrecognized rows cannot erase the last useful inventory when nothing can be classified.
+        const hasKnownStatus = inventory.some(line => connectedInLine(line) || authRequiredInLine(line) ||
+          /\s-\s(?:[✗✘×!]\uFE0F?\s*)?(?:failed to connect|connection error|disconnected|not connected)\s*$/i.test(line));
+        if (!problem && hasKnownStatus && email) await writeConnectorStatus(all, inventory.filter(authRequiredInLine).map(connectorName), email);
       })
       .finally(() => {
         connectorRun = null;
@@ -273,18 +290,19 @@ async function connectors(folder: string, intake: string, email: string | undefi
   if (testMode) await connectorRun;
   const now = connectorCache && connectorCache.key === key ? connectorCache : null;
   if (now) return { ...now, wanted, checking: Boolean(connectorRun) && !testMode };
-  return { at: 0, connected: [] as string[], missing: [] as string[], key, wanted, checking: true, failed: false, login: undefined };
+  return { at: 0, connected: [] as string[], missing: [] as string[], needsAuth: [] as string[], unavailable: [] as string[], key, wanted, checking: true, failed: false, problem: undefined as string | undefined, login: undefined };
 }
 let connectorRun: Promise<void> | null = null;
 
-async function writeConnectorStatus(connected: string[]) {
+async function writeConnectorStatus(connected: string[], needsAuth: string[], scannedEmail: string) {
   try {
     const file = path.join(stateDir(), "connector-status.json");
     const tmp = `${file}.${process.pid}.tmp`;
     await mkdir(stateDir(), { recursive: true });
     // Tied to the signed-in account, so another account's result is never read as this one's.
     const account = await signedInEmail();
-    await writeFile(tmp, `${JSON.stringify({ checkedAt: new Date().toISOString(), account, connected }, null, 2)}\n`);
+    if (!account || account.toLowerCase() !== scannedEmail.toLowerCase()) return;
+    await writeFile(tmp, `${JSON.stringify({ checkedAt: new Date().toISOString(), source: "claude-mcp-list", account, connected, needsAuth }, null, 2)}\n`);
     await rename(tmp, file);
   } catch {
     // Readiness checks then say "not checked yet"; nothing else depends on this file.
@@ -878,27 +896,34 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
   });
 
   const live = scaffolded && Boolean(state.workspaceId);
-  const conn = live ? await connectors(folder, intake, account.email, refresh) : null;
+  const accountMismatch = Boolean(!account.checkFailed && account.loggedIn && googleEmail && account.email && googleEmail.toLowerCase() !== account.email.toLowerCase());
+  const conn = live && !accountMismatch ? await connectors(folder, intake, account.loggedIn && !account.checkFailed ? account.email : undefined, refresh) : null;
+  const unavailableDetail = conn?.unavailable.length
+    ? `Could not confirm: ${conn.unavailable.join(", ")}. Press Check again. If it persists, ask AI & Systems to check service availability and access.`
+    : "";
   add({
     id: "connectors",
     group: "Full capability",
     title: "Connect your accounts",
-    detail: !conn
+    detail: accountMismatch ? "Claude and AgentOS setup are signed into different accounts. Choose the same work account, then press Check again."
+      : !conn
       ? "After onboarding, check DataHub (org) and the other accounts selected for your role."
       : conn.checking && !conn.at
         ? "Checking your connected accounts in the background. The screen updates when the check finishes."
       : conn.failed
-        ? "Claude could not finish checking your accounts. Press Check again to retry."
+        ? conn.problem ?? "Claude could not finish the connector check. Press Check again."
       : conn.missing.length
         ? `Connected: ${conn.connected.length} of ${conn.wanted.length}. Still to do: ${conn.missing.join(", ")}. ` +
           (conn.login
             ? `Connect ${conn.login} to open its sign-in. Use your Manukora account, then press Check again for the next connector.`
-            : "Open Claude connector settings and enable the listed accounts. Then open the sign-in terminal, type /mcp and use the arrow keys and Enter. Choose Show unused connectors if needed, select the connector, then Authenticate. Type /exit when done and press Check again.") +
+            : conn.needsAuth.length
+              ? `Sign in to ${conn.needsAuth.join(", ")}. In the sign-in terminal, type /mcp and choose Show unused connectors if needed, then Authenticate. Type /exit and press Check again. For accounts not listed, check availability in Claude connector settings.`
+              : "These accounts did not appear in the list. Check Claude connector settings or open the terminal, type /mcp and choose Show unused connectors to see what is available for your role.") +
           (conn.missing.includes("DataHub (org)") ? " Choose DataHub Org for company data. Finance has a separate connector." : "") +
-          " You can Skip for now and return later."
-        : "All your accounts are connected.",
-    status: !conn ? "waiting" : conn.checking && !conn.at ? "working" : conn.failed ? "failed" : conn.missing.length ? "needs-you" : "done",
-    actionLabel: conn?.missing.length && !conn.failed ? (conn.login ? `Connect ${conn.login}` : "Open Claude sign-in terminal") : undefined,
+          " You can Skip for now and return later." + (unavailableDetail ? " " + unavailableDetail : "")
+        : unavailableDetail || "Claude lists all selected accounts as connected. Run /audit for a read check.",
+    status: accountMismatch ? "needs-you" : !conn ? "waiting" : conn.checking && !conn.at ? "working" : conn.failed ? "failed" : (conn.missing.length || conn.unavailable.length) ? "needs-you" : "done",
+    actionLabel: conn?.missing.length && !conn.failed ? (conn.login ? `Connect ${conn.login}` : conn.needsAuth.length ? "Open Claude sign-in terminal" : "View available connectors") : undefined,
     connectorLogin: conn?.login,
     link: conn?.missing.length && !conn.failed ? "https://claude.ai/customize/connectors" : undefined,
     linkLabel: "Open Claude connector settings",
@@ -942,9 +967,9 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
     group: "Full capability",
     title: "Set up 1Password",
     detail: tokenStored
-      ? "Your token is stored, so tools can read the vault without prompting."
+      ? "Your AgentOS token is stored. Shared-key access depends on its assigned vaults. Website sign-in uses your own 1Password browser extension."
       : opReady
-        ? "The 1Password CLI is installed. Copy your team's AgentOS token from 1Password (AI & Systems gives your team access) and store it here, so tools read the vault without asking each time."
+        ? "The 1Password CLI is installed. Copy the scoped AgentOS token assigned to you by AI & Systems and store it here, so tools read the vault without asking each time."
         : "Install the 1Password CLI, then come back. Needed for transcription and role tools.",
     status: tokenStored ? "done" : live ? "needs-you" : "waiting",
     actionLabel: opReady ? "Store my token" : "Download it",
@@ -1177,6 +1202,18 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
     repeatable: true,
   });
 
+  if (folderReady && signedIn && !account.checkFailed && isManukoraTeam(account) && (!service?.identity || googleEmail) && !accountMismatch) {
+    add({
+      id: "work-browser-chat",
+      group: "Your interface",
+      title: "Use your work Chrome in a chat",
+      detail: "Optional. Open a new chat with Claude in Chrome available. Use the extension in your signed-in work profile. You choose the site and confirm your browser before it opens a task tab.",
+      status: "done",
+      actionLabel: "Open a browser chat",
+      repeatable: true,
+    });
+  }
+
   const auditStarted = state.confirmed.includes("audit");
   add({
     id: "audit",
@@ -1198,7 +1235,7 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
   // Each targeted sign-in finishes separately even if other selected accounts are still missing.
   const connectorHandoff = handoffs.connectors;
   if (connectorHandoff?.name.startsWith("Connect ") && !finished.includes("connectors") &&
-      conn?.connected.some(name => connectorNameMatches(connectorHandoff.name.slice("Connect ".length), name))) {
+      conn && !conn.failed && conn.connected.some(name => connectorNameMatches(connectorHandoff.name.slice("Connect ".length), name))) {
     finished.push("connectors");
   }
   // Signed in to Claude in a terminal, but Paseo may still show Claude as Unavailable until it
@@ -1810,7 +1847,7 @@ async function disableServers(folder: string, names: string[]) {
 // press could open a second chat or terminal. While a press is still being handled, another press
 // of the same button waits for it instead (2.4.4 review).
 const actionsRunning = new Set<string>();
-const launchSteps = new Set(["agentos-update", "claude-signin", "audit", "onboard", "connectors", "onepassword", "codex", "tune-up", "resume"]);
+const launchSteps = new Set(["agentos-update", "claude-signin", "audit", "onboard", "connectors", "onepassword", "codex", "tune-up", "resume", "work-browser-chat"]);
 const launches = new Map<string, { result: Promise<ActionResult>; expires: number }>();
 
 export function runAction(paseo: Paseo, stepId: string, values: Record<string, string>, operationId?: string): Promise<ActionResult> {
@@ -1879,6 +1916,18 @@ async function runActionNow(paseo: Paseo, stepId: string, values: Record<string,
     });
   const startAgent = async (prompt: string, title: string) => {
     const account = await requireAccount();
+    if (stepId === "work-browser-chat") {
+      const service = await loadService();
+      if (!service && !(await bundledRepo())) throw new Error("Open AgentOS setup and reconnect to Manukora before starting a work-browser chat.");
+      if (service?.identity && !(await identityToken(service.identity.clientId))) {
+        throw new Error("Open AgentOS setup and sign in with Google before starting a work-browser chat.");
+      }
+      const email = service?.identity ? await signedInEmail() : undefined;
+      if (!account.email || !isManukoraTeam(account) ||
+          (service?.identity && (!email || email.toLowerCase() !== account.email.toLowerCase()))) {
+        throw new Error("Choose the same Manukora work account in Claude and AgentOS setup before opening a browser chat.");
+      }
+    }
     let now = await loadState();
     // An action can receive a fresh sign-in before the status poll does. Hand it
     // to the provider check, including when the earlier terminal notice has aged out.
@@ -1896,7 +1945,9 @@ async function runActionNow(paseo: Paseo, stepId: string, values: Record<string,
     }
     if (claudeCheckPending(now) || (isManukoraTeam(account) && signInHandedOff(now))) throw new Error(CLAUDE_CHECKING_TEXT);
     const workspace = await openWorkspace();
-    const agent = await workspace.agents.create({ config: CLAUDE_AGENT, title, prompt });
+    // The SDK places env alongside config. Only this manually opened chat receives the opt-in.
+    const options = stepId === "work-browser-chat" ? { env: { CLAUDE_CODE_ENABLE_CFC: "1" } } : {};
+    const agent = await workspace.agents.create({ config: CLAUDE_AGENT, title, prompt, ...options });
     recordOpened?.({ workspaceId: workspace.id, agentId: agent.id, message: `Opened "${title}". Setup could not save the remaining progress. Check the setup page again.` });
     await handedOff("chat", title);
     return { workspaceId: workspace.id, agentId: agent.id };
@@ -2073,13 +2124,27 @@ async function runActionNow(paseo: Paseo, stepId: string, values: Record<string,
       });
       return { message: "Onboarding started.", ...launched };
     }
+    case "work-browser-chat": {
+      const opened = await startAgent(
+        "This is an attended work-browser chat. Ask me which task, work site and browser or computer I want, then wait for my reply before using tools. Follow references/browser.md. Use my existing work session and open a new task tab only when needed. Stop browser tools, including page reads and screenshots, during sign-in, 1Password unlock and MFA. Resume after I confirm. If the extension tools are unavailable, tell me.",
+        "Work browser",
+      );
+      return { ...opened, message: "Opened a work-browser chat." };
+    }
     case "connectors": {
       const target = values.connectorLogin;
+      const account = await requireAccount();
+      const service = await loadService();
+      if (service?.identity) {
+        const email = await signedInEmail();
+        if (email && email.toLowerCase() !== account.email?.toLowerCase()) {
+          throw new Error("Choose the same work account in Claude and AgentOS setup, then press Check again.");
+        }
+      }
       if (!target) {
         connectorCache = null;
         return openTerminal("Connect your accounts", "claude");
       }
-      const account = await requireAccount();
       const folder = await currentFolder();
       const intake = await readIfThere(path.join(folder, "aios-intake.md"));
       const key = JSON.stringify([folder, account.email, connectorPlan(intake).accounts]);
