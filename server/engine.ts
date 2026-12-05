@@ -564,17 +564,19 @@ const TUNE_UP_NAME = "AgentOS tune-up";
 
 // The live tune-up schedule, null when there is none, or undefined when Paseo could not be asked
 // (a failed list must never lead to a second schedule).
-export function findTuneUp(result: { code: number; out: string }): { id: string; cron: string; timezone: string } | null | undefined {
+export function findTuneUp(result: { code: number; out: string }): { id: string; cron: string; timezone: string; paused: boolean } | null | undefined {
   if (result.code !== 0) return undefined;
   const start = result.out.indexOf("[");
   if (start < 0) return undefined;
   try {
     const list = JSON.parse(result.out.slice(start)) as Array<{ id?: string; name?: string; cadence?: string; status?: string }>;
     if (!Array.isArray(list)) return undefined;
-    const found = list.find((item) => item?.name === TUNE_UP_NAME && item.status !== "completed");
-    if (!found?.id) return null;
+    const matching = list.filter((item) => item?.name === TUNE_UP_NAME && item.status !== "completed");
+    if (!matching.length) return null;
+    const found = matching[0];
+    if (matching.length !== 1 || !found.id) return undefined;
     const cadence = /^cron:(.+?)\s*(?:\(([^)]+)\))?\s*$/.exec(found.cadence ?? "");
-    return { id: found.id, cron: cadence?.[1]?.trim() ?? "", timezone: cadence?.[2]?.trim() ?? "" };
+    return { id: found.id, cron: cadence?.[1]?.trim() ?? "", timezone: cadence?.[2]?.trim() ?? "", paused: found.status === "paused" };
   } catch {
     return undefined;
   }
@@ -582,6 +584,59 @@ export function findTuneUp(result: { code: number; out: string }): { id: string;
 
 async function liveTuneUp() {
   return findTuneUp(await run(paseoCli(), ["schedule", "ls", "--json"], { timeoutMs: 30000 }));
+}
+
+type TuneUpRun = { startedAt: number; status: "succeeded" | "running" | "failed" };
+
+// Keep only a run's timestamp and outcome. The setup page never needs chat output.
+export function latestTuneUpRun(result: { code: number; out: string }): TuneUpRun | null | undefined {
+  if (result.code !== 0) return undefined;
+  try {
+    const jsonAt = result.out.search(/^\s*\[(?=\s*[\]{])/m);
+    if (jsonAt < 0) return undefined;
+    const rows = JSON.parse(result.out.slice(jsonAt));
+    if (!Array.isArray(rows)) return undefined;
+    let latest: TuneUpRun | null = null;
+    let unverifiedAt = -Infinity;
+    for (const row of rows) {
+      if (typeof row?.startedAt !== "string") return undefined;
+      const startedAt = Date.parse(row.startedAt);
+      if (!Number.isFinite(startedAt)) return undefined;
+      if (!["succeeded", "running", "failed"].includes(row.status)) {
+        unverifiedAt = Math.max(unverifiedAt, startedAt);
+      } else if (!latest || startedAt > latest.startedAt) {
+        latest = { startedAt, status: row.status };
+      } else if (startedAt === latest.startedAt && row.status !== latest.status) {
+        unverifiedAt = Math.max(unverifiedAt, startedAt);
+      }
+    }
+    if (rows.length > 0 && (!latest || unverifiedAt >= latest.startedAt)) return undefined;
+    return latest;
+  } catch {
+    return undefined;
+  }
+}
+
+export function tuneUpOutcome(paused: boolean, run: TuneUpRun | null | undefined, reportAt: number, scheduledAt: number, now: number, manualAt = 0): { status: Step["status"]; note: string } {
+  // A manual tune-up can recover the workspace without proving that its schedule works.
+  if (manualAt > (run?.startedAt ?? 0) && manualAt <= now && now - manualAt < 8 * 86400000) {
+    if (reportAt >= manualAt) {
+      const next = paused ? "Resume the paused schedule in Paseo Schedules." : "Setup will verify the next scheduled run.";
+      return { status: "todo", note: `The manual tune-up updated this workspace on ${new Date(reportAt).toLocaleDateString()}. ${next}` };
+    }
+    if (now - manualAt < HANDOFF_FRESH_MS) return { status: "working", note: "The manual tune-up has started. Check its chat for progress. Setup is waiting for the workspace report." };
+  }
+  if (paused) return { status: "needs-you", note: "This schedule is paused. Resume it in Paseo Schedules, or run a tune-up now." };
+  if (run === undefined) return { status: "needs-you", note: "Paseo could not verify the scheduled run history. Check again or run a tune-up now." };
+  const expired = now - (run?.startedAt ?? scheduledAt) > 8 * 24 * 3600 * 1000;
+  if (!run) return expired
+    ? { status: "needs-you", note: "No scheduled run was recorded in the past week. Run a tune-up now." }
+    : { status: "todo", note: "Scheduled. Paseo has not recorded a run yet." };
+  if (expired) return { status: "needs-you", note: "Paseo has no recent scheduled run. Run a tune-up now." };
+  if (run.status === "running") return { status: "working", note: "Your scheduled tune-up is running. Check again when it finishes." };
+  if (run.status === "failed") return { status: "needs-you", note: "The last scheduled tune-up failed. Run it now to try again." };
+  if (reportAt < run.startedAt) return { status: "needs-you", note: "Paseo recorded a run, but this workspace has no updated tune-up report. Run a tune-up now." };
+  return { status: "done", note: `Paseo recorded a successful run on ${new Date(run.startedAt).toLocaleDateString()}. This workspace has an updated tune-up report.` };
 }
 
 async function mtimeOf(file: string) {
@@ -916,17 +971,15 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
         ? `Connected: ${conn.connected.length} of ${conn.wanted.length}. Still to do: ${conn.missing.join(", ")}. ` +
           (conn.login
             ? `Connect ${conn.login} to open its sign-in. Use your Manukora account, then press Check again for the next connector.`
-            : conn.needsAuth.length
-              ? `Sign in to ${conn.needsAuth.join(", ")}. In the sign-in terminal, type /mcp and choose Show unused connectors if needed, then Authenticate. Type /exit and press Check again. For accounts not listed, check availability in Claude connector settings.`
-              : "These accounts did not appear in the list. Check Claude connector settings or open the terminal, type /mcp and choose Show unused connectors to see what is available for your role.") +
+            : "Open Claude connector settings in your browser with your Manukora account. Choose Connect for each missing account, then return here and press Check again. If a connector is unavailable, ask AI & Systems for access.") +
           (conn.missing.includes("DataHub (org)") ? " Choose DataHub Org for company data. Finance has a separate connector." : "") +
           " You can Skip for now and return later." + (unavailableDetail ? " " + unavailableDetail : "")
         : unavailableDetail || "Claude lists all selected accounts as connected. Run /audit for a read check.",
     status: accountMismatch ? "needs-you" : !conn ? "waiting" : conn.checking && !conn.at ? "working" : conn.failed ? "failed" : (conn.missing.length || conn.unavailable.length) ? "needs-you" : "done",
-    actionLabel: conn?.missing.length && !conn.failed ? (conn.login ? `Connect ${conn.login}` : conn.needsAuth.length ? "Open Claude sign-in terminal" : "View available connectors") : undefined,
+    actionLabel: conn?.missing.length && !conn.failed ? (conn.login ? `Connect ${conn.login}` : "Open Claude connector settings") : undefined,
     connectorLogin: conn?.login,
     link: conn?.missing.length && !conn.failed ? "https://claude.ai/customize/connectors" : undefined,
-    linkLabel: "Open Claude connector settings",
+    linkLabel: conn?.login ? "Open Claude connector settings" : undefined,
     skippable: true,
     repeatable: Boolean(conn),
   });
@@ -936,12 +989,11 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
   const teamNames = team ? Object.keys(team.keys) : [];
   const viaService = Boolean(service?.identity);
   const opReady = !viaService && ok(facts["1password-cli"]);
-  const tokenStored =
-    opReady && live
-      ? /Stored for your tools:\s*yes/i.test(
-          (await run("pwsh", ["-NoProfile", "-File", "scripts/op-service-account.ps1", "-Status"], { cwd: folder, timeoutMs: 30000 })).out,
-        )
-      : false;
+  const vaultStatus = opReady && live
+    ? await run("pwsh", ["-NoProfile", "-File", "scripts/op-service-account.ps1", "-Status"], { cwd: folder, timeoutMs: 30000 })
+    : null;
+  const tokenStored = vaultStatus?.code === 0 && /Stored for your tools:\s*yes/i.test(vaultStatus.out);
+  const vaultAvailable = vaultStatus?.code === 0 && /Present in this terminal:\s*yes/i.test(vaultStatus.out);
   const connectedLabels = [...new Set(teamNames.map(friendlyKey).filter(Boolean))];
   const missingLabels = [...new Set((team?.unavailable ?? []).map(friendlyKey).filter(Boolean))];
   if (viaService) {
@@ -966,13 +1018,15 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
     id: "onepassword",
     group: "Full capability",
     title: "Set up 1Password",
-    detail: tokenStored
-      ? "Your AgentOS token is stored. Shared-key access depends on its assigned vaults. Website sign-in uses your own 1Password browser extension."
+    detail: tokenStored && !vaultAvailable
+      ? "Your AgentOS token is stored, but this Paseo process cannot use it. Fully quit Paseo, including its tray or menu-bar item, and reopen it from a new signed-in terminal. Press Check again before starting a connector that uses the vault."
+      : vaultAvailable
+      ? "Paseo has the unattended credential for this session. Shared-key access depends on its assigned vaults. Website sign-in uses your own 1Password browser extension."
       : opReady
         ? "The 1Password CLI is installed. Copy the scoped AgentOS token assigned to you by AI & Systems and store it here, so tools read the vault without asking each time."
         : "Install the 1Password CLI, then come back. Needed for transcription and role tools.",
-    status: tokenStored ? "done" : live ? "needs-you" : "waiting",
-    actionLabel: opReady ? "Store my token" : "Download it",
+    status: vaultAvailable ? "done" : live ? "needs-you" : "waiting",
+    actionLabel: tokenStored && !vaultAvailable ? undefined : opReady ? "Store my token" : "Download it",
     link: opReady ? undefined : "https://1password.com/downloads/command-line",
     skippable: true,
   });
@@ -991,7 +1045,7 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
         ? "Shared keys are referenced from 1Password. No values are stored in your files."
         : "Connects transcription and your role's tools to the company vault.",
     // Waits for a stored token, not just an installed CLI, so it cannot run without one.
-    status: state.keysOutstanding ? "needs-you" : keysIn ? "done" : !live || !opReady || !tokenStored ? "waiting" : "todo",
+    status: state.keysOutstanding ? "needs-you" : keysIn ? "done" : !live || !opReady || !vaultAvailable ? "waiting" : "todo",
     actionLabel: "Connect them",
     skippable: true,
   });
@@ -1153,7 +1207,10 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
       s.tuneUpScheduledAt ??= Date.now();
     });
   }
-  const since = Math.max(lastTuneUp, state.tuneUpScheduledAt ?? Date.now(), state.tuneUpRunAt ?? 0);
+  const runHistory = liveSchedule && !liveSchedule.paused
+    ? latestTuneUpRun(await run(paseoCli(), ["schedule", "logs", liveSchedule.id, "--json"], { timeoutMs: 15000 }))
+    : undefined;
+  const outcome = liveSchedule ? tuneUpOutcome(liveSchedule.paused, runHistory, lastTuneUp, state.tuneUpScheduledAt ?? Date.now(), Date.now(), state.tuneUpRunAt) : undefined;
   // The live schedule wins, then the one saved at onboarding, then a suggestion. A custom cron that
   // cannot be shown as a day and a time is kept and shown as it is, never replaced by the suggestion.
   const savedCron = liveSchedule?.cron || tuneUp.split(/\s+/).slice(0, 5).join(" ");
@@ -1169,23 +1226,21 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
         ]),
     { key: "timezone", label: "Time zone", secret: false, value: savedZone },
   ];
-  const overdue = scheduled && Date.now() - since > 8 * 24 * 3600 * 1000;
+  const runNow = outcome?.status === "needs-you";
   add({
     id: "tune-up",
     group: "Finish",
     title: "Schedule your tune-up",
     detail: liveSchedule === undefined
-      ? "Paseo could not check your tune-up schedule. Press Check again to retry."
-      : overdue
-      ? "Your tune-up has not run for over a week, probably because the computer was asleep. Run it now?"
-      : scheduled
-        ? `Your tune-up runs ${customCron ? `on your own schedule (${customCron})` : `${tuneUpWhen.day === "Every day" || tuneUpWhen.day === "Weekdays" ? tuneUpWhen.day.toLowerCase() : `every ${tuneUpWhen.day}`} at ${tuneUpWhen.time}`}. Leave your computer on at that time. To change it, edit below and press Change it.`
+      ? "Paseo could not identify one tune-up schedule. Open Paseo Schedules, check for duplicate AgentOS tune-ups, then press Check again."
+      : outcome
+        ? `${outcome.note} Schedule: ${customCron || `${tuneUpWhen.day} at ${tuneUpWhen.time}`} (${savedZone}). Leave your computer on at that time.`
         : "Keeps AgentOS fast and tidy, and updates it, its connections and Claude Code. Your computer needs to be on at the time you choose.",
-    status: liveSchedule === undefined ? "waiting" : overdue ? "needs-you" : scheduled ? "done" : live ? "todo" : "waiting",
-    actionLabel: liveSchedule === undefined ? undefined : overdue ? "Run it now" : scheduled ? "Change it" : "Schedule it",
+    status: liveSchedule === undefined ? "waiting" : outcome?.status ?? (live ? "todo" : "waiting"),
+    actionLabel: liveSchedule === undefined || outcome?.status === "working" ? undefined : runNow ? "Run it now" : scheduled ? "Change it" : "Schedule it",
     skippable: true,
-    repeatable: overdue || scheduled,
-    inputs: overdue ? [] : whenInputs,
+    repeatable: scheduled && outcome?.status !== "working",
+    inputs: runNow || outcome?.status === "working" ? [] : whenInputs,
   });
 
   // A short guide on organising work in Paseo (workspaces, tabs, 10 rules of thumb from Mike Bell).
@@ -1232,6 +1287,7 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
   const finished = steps
     .filter((step) => handoffs[step.id] && step.status === "done" && !(step.id === "claude-signin" && account.checkFailed))
     .map((step) => step.id);
+  if (state.tuneUpRunAt && lastTuneUp >= state.tuneUpRunAt && handoffs["tune-up"] && !finished.includes("tune-up")) finished.push("tune-up");
   // Each targeted sign-in finishes separately even if other selected accounts are still missing.
   const connectorHandoff = handoffs.connectors;
   if (connectorHandoff?.name.startsWith("Connect ") && !finished.includes("connectors") &&
@@ -2143,7 +2199,7 @@ async function runActionNow(paseo: Paseo, stepId: string, values: Record<string,
       }
       if (!target) {
         connectorCache = null;
-        return openTerminal("Connect your accounts", "claude");
+        return { message: "Finish connecting in Claude connector settings using your Manukora account, then press Check again." };
       }
       const folder = await currentFolder();
       const intake = await readIfThere(path.join(folder, "aios-intake.md"));
@@ -2280,12 +2336,12 @@ async function runActionNow(paseo: Paseo, stepId: string, values: Record<string,
       });
       return { message: "Downloading AgentOS." };
     case "tune-up": {
-      if ((await status(false)).steps.find((s) => s.id === "tune-up")?.status === "needs-you") {
-        // Recorded only once the tune-up has actually started, so a failed start keeps the reminder.
+      const step = (await status(false)).steps.find((s) => s.id === "tune-up");
+      if (step?.status === "working") return { message: "A tune-up is already in progress. Check its chat for progress." };
+      if (step?.status === "needs-you" && !values.cron && !values.day) {
+        const manualAt = Date.now();
         const started = await startAgent("/os-tune-up unattended", "AgentOS tune-up");
-        await updateState((state) => {
-          state.tuneUpRunAt = Date.now();
-        });
+        await updateState(state => { state.tuneUpRunAt = manualAt; });
         return { message: "Running your tune-up now.", ...started };
       }
       // Older setup screens sent a cron field; current ones send a day and a time.
