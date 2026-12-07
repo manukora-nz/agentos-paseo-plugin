@@ -84,7 +84,7 @@ export type Runner = (cmd: string, args: string[], options?: { timeoutMs?: numbe
 const firstLine = (text: string) => text.split("\n")[0]?.trim() ?? "";
 
 // The same facts scripts/setup/preflight.sh prints on a Mac, read on Windows.
-export async function windowsPreflight(run: Runner, folders: string[]): Promise<Record<string, string>> {
+export async function windowsPreflight(run: Runner, folders: string[], searchPath = env.PATH ?? ""): Promise<Record<string, string>> {
   const facts: Record<string, string> = { platform: `Windows ${env.PROCESSOR_ARCHITECTURE ?? ""}`.trim(), "developer-tools": "ok" };
   const version = async (cmd: string, args: string[]) => {
     const result = await run(cmd, args, { timeoutMs: 20000 });
@@ -92,12 +92,11 @@ export async function windowsPreflight(run: Runner, folders: string[]): Promise<
   };
 
   // Each check starts a process, which is slow on Windows; run them together.
-  const [git, node, pwsh, pythonDirect, op, claude] = await Promise.all([
+  const [git, node, pwsh, pythonDirect, claude] = await Promise.all([
     version("git", ["--version"]),
     version("node", ["--version"]),
     version("pwsh", ["-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.ToString()"]),
     version("python", ["--version"]),
-    version("op", ["--version"]),
     version("claude", ["--version"]),
   ]);
   facts.git = git ? `ok ${git.replace(/^git version\s*/, "")}` : "missing";
@@ -117,7 +116,7 @@ export async function windowsPreflight(run: Runner, folders: string[]): Promise<
     facts.python = major === 3 && minor >= 10 ? `ok ${shown}` : `needs-attention ${shown} (Python 3.10 or later is required)`;
   }
 
-  facts["1password-cli"] = op ? `ok ${op}` : "missing";
+  facts["1password-cli"] = resolveWindowsCommand("op", searchPath) ? "ok" : "missing";
 
   if (claude) {
     facts["claude-code"] = `ok ${claude.split(" ")[0]}`;

@@ -71,7 +71,7 @@ const ok = (value?: string) => (value ?? "").startsWith("ok");
 const COMPUTER = isWindows ? "PC" : "Mac";
 
 async function preflight(folder: string) {
-  if (isWindows) return windowsPreflight(run, [expandHome(folder)]);
+  if (isWindows) return windowsPreflight(run, [expandHome(folder)], String(toolEnvironment().PATH ?? ""));
   const root = await repoRoot();
   const result = await run("sh", [path.join(root, "scripts/setup/preflight.sh"), folder], {
     cwd: root,
@@ -1132,8 +1132,9 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
   }
 
   const roleServers = hasFolder ? await roleServerPicks(folder, intake) : [];
-  const roleOff = roleServers.filter((s) => !s.enabled).map((s) => s.name);
-  const roleReady = keysIn && !state.keysOutstanding;
+  const managed = viaService ? await managedRoleTools(roleServers, teamNames) : null;
+  const roleOff = (managed?.ready ?? roleServers).filter((s) => !s.enabled).map((s) => s.name);
+  const roleReady = managed ? !managed.pending.length : keysIn && !state.keysOutstanding;
   add({
     id: "role-tools",
     group: "Full capability",
@@ -1142,12 +1143,14 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
       ? "Decided by your answers in onboarding."
       : !roleServers.length
         ? "Nothing extra for your role."
-        : roleOff.length
+        : managed
+          ? [roleOff.length ? `To turn on: ${roleOff.join(", ")}.` : "", managed.pending.length ? `Waiting for assigned access: ${managed.pending.join(", ")}.` : ""].filter(Boolean).join(" ") || "All on."
+          : roleOff.length
           ? `To turn on: ${roleOff.join(", ")}.`
           : roleReady
             ? "All on."
             : "Switched on, and waiting for the shared keys.",
-    status: !scaffolded ? "waiting" : !roleServers.length || (!roleOff.length && roleReady) ? "done" : roleOff.length && roleReady ? "todo" : "waiting",
+    status: !scaffolded ? "waiting" : !roleServers.length || (!roleOff.length && roleReady) ? "done" : roleOff.length && (managed || roleReady) ? "todo" : "waiting",
     actionLabel: "Turn them on",
     skippable: scaffolded && roleServers.length > 0 && !(roleReady && !roleOff.length),
   });
@@ -1401,6 +1404,26 @@ async function roleServerPicks(folder: string, intake: string) {
   return names.map((name) => ({ name, enabled: enabled.includes(name) }));
 }
 
+type RoleTool = { name: string; enabled: boolean };
+type ToolRequirement = { kind: string; server?: string; keys?: string[]; envKeys?: string[] };
+
+// Use the same release registry as /audit. A missing declaration must not be treated as keyless.
+async function managedRoleTools(picks: RoleTool[], assigned: string[]) {
+  const ready: RoleTool[] = [];
+  const pending: string[] = [];
+  if (!picks.length) return { ready, pending };
+  const file = path.join(await repoRoot(), "references/requirements-registry.json");
+  const raw = await readIfThere(file);
+  const entries: ToolRequirement[] = raw ? JSON.parse(raw).entries : [];
+  for (const pick of picks) {
+    const entry = entries.find(e => e.kind === "mcp" && e.server === pick.name);
+    if (Array.isArray(entry?.keys) && Array.isArray(entry.envKeys)
+      && [...entry.keys, ...entry.envKeys].every(key => assigned.includes(key))) ready.push(pick);
+    else pending.push(pick.name);
+  }
+  return { ready, pending };
+}
+
 function quoteForShell(value: string) {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
@@ -1541,6 +1564,13 @@ export function outstandingKeys(out: string) {
 }
 
 // Run through a login shell so a token stored moments ago is visible without restarting Paseo.
+async function usesManagedKeys() {
+  if (await bundledRepo()) return false;
+  const service = await loadService();
+  if (!service) throw new Error("Connect to Manukora before setting up role tools or credentials.");
+  return Boolean(service.identity);
+}
+
 async function fillSharedKeys(folder: string) {
   const shell = process.env.SHELL || "/bin/zsh";
   const out = assertRan(
@@ -2212,11 +2242,13 @@ async function runActionNow(paseo: Paseo, stepId: string, values: Record<string,
       return { ...opened, message: `Finish the sign-in for ${target} in your browser, then return to AgentOS setup and press Check again.` };
     }
     case "onepassword": {
+      if (await usesManagedKeys()) throw new Error("Your work sign-in provides assigned keys. Open AgentOS setup to check access.");
       const facts = await preflight(await currentFolder());
       if (!ok(facts["1password-cli"])) return { message: "Install the 1Password CLI from the page that just opened, then come back." };
       return openTerminal("Store 1Password token", "pwsh", ["-NoProfile", "-File", "scripts/op-service-account.ps1", "-Set", "-FromClipboard"]);
     }
     case "shared-keys": {
+      if (await usesManagedKeys()) throw new Error("Your work sign-in provides assigned keys. Open AgentOS setup to check access.");
       const folder = await currentFolder();
       startJob("shared-keys", async () => {
         await ensureLocalKeysFile(folder);
@@ -2273,7 +2305,22 @@ async function runActionNow(paseo: Paseo, stepId: string, values: Record<string,
     case "role-tools": {
       const folder = await currentFolder();
       const intake = await readIfThere(path.join(folder, "aios-intake.md"));
-      const picks = (await roleServerPicks(folder, intake)).filter((s) => !s.enabled).map((s) => s.name);
+      const selected = await roleServerPicks(folder, intake);
+      if (await usesManagedKeys()) {
+        // An action rechecks names only. No vault discovery or local credential file is needed.
+        const initial = await managedRoleTools(selected, []);
+        const access = initial.pending.length ? await teamKeys(false, true) : null;
+        const { ready, pending } = access?.configured ? await managedRoleTools(selected, Object.keys(access.keys)) : initial;
+        const names = ready.filter(tool => !tool.enabled).map(tool => tool.name);
+        if (names.length) {
+          await enableServers(folder, names);
+          await markRestart();
+        }
+        const message = names.length ? `Turned on ${names.join(", ")}. Fully quit and reopen Paseo.` : "";
+        const waiting = pending.length ? `Waiting for assigned access: ${pending.join(", ")}.` : "";
+        return { message: [message, waiting].filter(Boolean).join(" ") || "Your selected tools are already set up." };
+      }
+      const picks = selected.filter(s => !s.enabled).map(s => s.name);
       await enableServers(folder, picks);
       await ensureLocalKeysFile(folder);
       await fillSharedKeys(folder);
