@@ -490,7 +490,7 @@ const KEY_LABELS: Record<string, string> = {
   XERO_ORA_CLIENT_ID: "Xero US",
   XERO_ORA_CLIENT_SECRET: "",
   N8N_API_KEY: "n8n",
-  NOTION_TOKEN: "full-workspace Notion",
+  NOTION_TOKEN: "optional local Notion integration",
   N8N_API_URL: "",
   XERO_SCOPES: "",
 };
@@ -792,6 +792,9 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
   ) => steps.push(applyJob({ skippable: false, inputs: [], repeatable: false, ...step }));
 
   const missingTools = ["git", "node", "powershell", "python"].filter((tool) => !ok(facts[tool]));
+  const macPowerShellHint = !isWindows && missingTools.includes("powershell")
+    ? " AgentOS uses PowerShell for its safety checks. Choose Install them to turn those checks on."
+    : "";
   const existingNodeMismatch = isWindows && facts.node?.startsWith("needs-attention");
   const devTools = ok(facts["developer-tools"]);
   add({
@@ -801,7 +804,7 @@ async function computeStatus(refresh: boolean): Promise<StatusResult> {
     detail: existingNodeMismatch
       ? `This PC has an unsupported Node version. ${facts.node.replace("needs-attention ", "")}. Ask AI & Systems to help switch versions, then check again.`
       : missingTools.length || !devTools
-        ? `Missing: ${[...(devTools ? [] : ["Apple developer tools"]), ...missingTools].join(", ")}.`
+        ? `Missing: ${[...(devTools ? [] : ["Apple developer tools"]), ...missingTools.map((name) => name === "powershell" ? "PowerShell" : name)].join(", ")}.${macPowerShellHint}`
         : "Git, Node, PowerShell and Python are ready.",
     status: missingTools.length || !devTools ? "todo" : "done",
     actionLabel: existingNodeMismatch ? undefined : "Install them",
