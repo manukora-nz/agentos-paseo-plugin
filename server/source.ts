@@ -218,8 +218,18 @@ function checkRelease(service: Service, initial: boolean) {
   return next;
 }
 
+// Only cache the account-bound display hint. Never persist an arbitrary service response.
+export function reviewReceipt(value: unknown) {
+  if (!value || typeof value !== "object") return {};
+  const {access, salt, subject} = value as Record<string, unknown>;
+  if ((access !== "open" && access !== "status") ||
+      typeof salt !== "string" || !/^[0-9a-f]{32}$/.test(salt) ||
+      typeof subject !== "string" || !/^[0-9a-f]{64}$/.test(subject)) return {};
+  return {review: {access, salt, subject}};
+}
+
 async function checkReleaseNow(service: Service, initial: boolean) {
-  const release = (await (await call(service, "/v1/release", initial ? 120000 : 10000)).json()) as { sha?: string };
+  const release = (await (await call(service, "/v1/release", initial ? 120000 : 10000)).json()) as { sha?: string; review?: unknown };
   if (!release.sha || !/^[a-f0-9]{40}$/.test(release.sha)) throw new Error("The Manukora service did not say which release to use.");
   await checkSourceLocation();
   const file = path.join(stateDir(), "release-check.json");
@@ -239,7 +249,7 @@ async function checkReleaseNow(service: Service, initial: boolean) {
   await repairTrackedSource();
   const tmp = file + "." + randomUUID() + ".tmp";
   try {
-    await writeFile(tmp, JSON.stringify({ sha: release.sha, bundleSha256: digest, checkedAt: new Date().toISOString() }), { mode: 0o600 });
+    await writeFile(tmp, JSON.stringify({ sha: release.sha, bundleSha256: digest, checkedAt: new Date().toISOString(), ...reviewReceipt(release.review) }), { mode: 0o600 });
     await rename(tmp, file);
   } catch {
     // An optional audit receipt must not turn a verified download into a failed sign-in.
